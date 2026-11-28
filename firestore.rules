@@ -402,6 +402,15 @@ service cloud.firestore {
             isLecturer()
             && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid == request.auth.uid
             && incoming().lecturerUid == request.auth.uid
+          ) ||
+          (
+            isStudent()
+            && incoming().studentUid == request.auth.uid
+            && exists(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId))
+            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentUid == request.auth.uid
+            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.courseId == incoming().courseId
+            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentId == incoming().studentId
+            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.lecturerUid == incoming().lecturerUid
           )
         );
       allow update: if isValidId(recordId) && isValidAttendanceRecord(incoming()) && incoming().updatedAt == request.time && (
@@ -415,6 +424,19 @@ service cloud.firestore {
           && incoming().studentUid == existing().studentUid
           && incoming().courseId == existing().courseId
           && incoming().lecturerUid == existing().lecturerUid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
+        ) ||
+        (
+          isStudent()
+          && existing().studentUid == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().enrollmentId == existing().enrollmentId
+          && incoming().studentId == existing().studentId
+          && incoming().studentUid == existing().studentUid
+          && incoming().courseId == existing().courseId
+          && incoming().lecturerUid == existing().lecturerUid
+          && incoming().sessionsAttended == existing().sessionsAttended + 1
+          && (incoming().totalSessions == existing().totalSessions || incoming().totalSessions == existing().totalSessions + 1)
           && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
         )
       );
@@ -448,6 +470,19 @@ service cloud.firestore {
           && incoming().courseId == existing().courseId
           && incoming().lecturerUid == existing().lecturerUid
           && incoming().diff(existing()).affectedKeys().hasOnly(['scores', 'sessionsAttended', 'totalSessions', 'updatedAt'])
+        ) ||
+        (
+          isStudent()
+          && existing().studentUid == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().studentId == existing().studentId
+          && incoming().studentUid == existing().studentUid
+          && incoming().courseId == existing().courseId
+          && incoming().lecturerUid == existing().lecturerUid
+          && incoming().scores == existing().scores
+          && incoming().sessionsAttended == existing().sessionsAttended + 1
+          && (incoming().totalSessions == existing().totalSessions || incoming().totalSessions == existing().totalSessions + 1)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
         )
       );
       allow delete: if isValidId(enrollmentId) && (

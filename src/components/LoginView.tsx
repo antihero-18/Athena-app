@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { ArrowRight, Cloud, Moon, Sun } from 'lucide-react';
+import { ArrowRight, Cloud } from 'lucide-react';
 import { useAcademic } from '../context/AcademicContext';
 import { SWISS_EASE } from '../utils/metrics';
 import { AthenaMark } from './AthenaMark';
+import { ThemeToggleIcon } from './ThemeToggleIcon';
 
 const QUICK_ROLES = [
   { label: 'Student (maya@student.edu)', email: 'maya@student.edu' },
@@ -61,7 +62,7 @@ export function LoginView() {
           aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
           className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
         >
-          {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          <ThemeToggleIcon darkMode={darkMode} className="h-4 w-4" />
         </button>
       </div>
 

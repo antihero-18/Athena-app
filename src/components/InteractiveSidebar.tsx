@@ -11,16 +11,15 @@ import {
   Layers,
   LayoutGrid,
   LogOut,
-  Moon,
   PlusSquare,
   SlidersHorizontal,
-  Sun,
   Users,
 } from 'lucide-react';
 import { useAcademic } from '../context/AcademicContext';
 import { Role } from '../types/academic';
 import { SWISS_EASE } from '../utils/metrics';
 import { AthenaMark } from './AthenaMark';
+import { ThemeToggleIcon } from './ThemeToggleIcon';
 
 export interface NavItemConfig {
   route: string;
@@ -362,11 +361,7 @@ export function InteractiveSidebar() {
           title={darkMode ? 'Light Mode' : 'Dark Mode'}
           className="flex h-10 w-full items-center overflow-hidden rounded-lg px-[14px] text-[#737373] transition-colors hover:bg-black/5 hover:text-[#0A0A0A] dark:text-[#A3A3A3] dark:hover:bg-white/10 dark:hover:text-[#FAFAFA]"
         >
-          {darkMode ? (
-            <Sun className="h-5 w-5 shrink-0" strokeWidth={1.75} />
-          ) : (
-            <Moon className="h-5 w-5 shrink-0" strokeWidth={1.75} />
-          )}
+          <ThemeToggleIcon darkMode={darkMode} className="h-5 w-5" strokeWidth={1.75} />
           <motion.span
             initial={false}
             animate={{

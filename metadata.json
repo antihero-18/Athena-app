@@ -1,6 +1,6 @@
 {
   "name": "ETHOS Academic",
   "description": "Minimalist Swiss-grid 3-in-1 Academic Management System for Students, Lecturers, and Administration.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Bell, Cloud, Moon, Sun, User as UserIcon } from 'lucide-react';
+import { Bell, Cloud, User as UserIcon } from 'lucide-react';
 import { AnnouncementsDrawer } from './components/AnnouncementsDrawer';
 import { AthenaMark } from './components/AthenaMark';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { InteractiveSidebar } from './components/InteractiveSidebar';
 import { LoginView } from './components/LoginView';
 import { ProfileModal } from './components/ProfileModal';
+import { ThemeToggleIcon } from './components/ThemeToggleIcon';
 import { AcademicProvider, useAcademic } from './context/AcademicContext';
 import { AdminAnalytics } from './pages/admin/AdminAnalytics';
 import { AdminCourses } from './pages/admin/AdminCourses';
@@ -167,7 +168,7 @@ function AcademicShell() {
                   title={darkMode ? 'Light Mode' : 'Dark Mode'}
                   className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
                 >
-                  {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                  <ThemeToggleIcon darkMode={darkMode} className="h-3.5 w-3.5" />
                 </button>
 
                 <button

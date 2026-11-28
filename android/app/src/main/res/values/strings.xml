@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">ETHOS Academic</string>
-    <string name="title_activity_main">ETHOS Academic</string>
-    <string name="package_name">edu.ethos.academic</string>
-    <string name="custom_url_scheme">edu.ethos.academic</string>
+    <string name="app_name">ATHENA Academic</string>
+    <string name="title_activity_main">ATHENA Academic</string>
+    <string name="package_name">edu.athena.academic</string>
+    <string name="custom_url_scheme">edu.athena.academic</string>
 </resources>

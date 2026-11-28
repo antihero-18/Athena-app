@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   EmailAuthProvider,
   User as FirebaseUser,
@@ -120,13 +121,14 @@ interface AcademicContextValue {
   switchPersona: (email: string) => void;
   logout: () => Promise<void>;
   navigate: (route: string) => void;
-  toggleDarkMode: () => void;
+  toggleDarkMode: (event?: React.MouseEvent<HTMLElement>) => void;
   updateEnrollmentScore: (
     enrollmentId: string,
     field: keyof AssessmentScores,
     value: number
   ) => void;
   markRollCall: (courseId: string, enrollmentId: string, status: RollCallStatus) => void;
+  checkInWithQr: (rawPayload: string) => Promise<ActionResult>;
   startNewSession: (courseId: string) => void;
   updateSyllabusCompletion: (courseId: string, value: number) => void;
   toggleSubmissionStatus: (enrollmentId: string, deadlineId: string) => void;
@@ -928,8 +930,64 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentUser, activeRoute]);
 
-  const toggleDarkMode = useCallback(() => {
-    setDarkMode((prev) => !prev);
+  const toggleDarkMode = useCallback((event?: React.MouseEvent<HTMLElement>) => {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    interface ViewTransitionResult {
+      ready: Promise<void>;
+    }
+    const doc = document as Document & {
+      startViewTransition?: (callback: () => void) => ViewTransitionResult;
+    };
+
+    if (typeof doc.startViewTransition !== 'function' || prefersReducedMotion) {
+      setDarkMode((prev) => !prev);
+      return;
+    }
+
+    let x = window.innerWidth - 40;
+    let y = 32;
+    if (event?.currentTarget) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      x = rect.left + rect.width / 2;
+      y = rect.top + rect.height / 2;
+    } else if (event && typeof event.clientX === 'number' && typeof event.clientY === 'number') {
+      x = event.clientX;
+      y = event.clientY;
+    }
+
+    const maxRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y)
+    );
+
+    const transition = doc.startViewTransition(() => {
+      flushSync(() => {
+        setDarkMode((prev) => {
+          const next = !prev;
+          document.documentElement.classList.toggle('dark', next);
+          return next;
+        });
+      });
+    });
+
+    void transition.ready.then(() => {
+      document.documentElement.animate(
+        {
+          clipPath: [
+            `circle(0px at ${x}px ${y}px)`,
+            `circle(${maxRadius}px at ${x}px ${y}px)`,
+          ],
+        },
+        {
+          duration: 280,
+          easing: 'cubic-bezier(0.42, 0, 0.58, 1)',
+          pseudoElement: '::view-transition-new(root)',
+        }
+      );
+    });
   }, []);
 
   const navigate = useCallback(
@@ -1159,6 +1217,167 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       [courseId]: (prev[courseId] ?? 17) + 1,
     }));
   }, []);
+
+  const checkInWithQr = useCallback(
+    async (rawPayload: string): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'student') {
+        return { ok: false, error: 'Only student accounts can check into lectures.' };
+      }
+
+      const trimmed = rawPayload.trim();
+      if (!trimmed) {
+        return { ok: false, error: 'Empty or unreadable QR code.' };
+      }
+
+      let parsedCourseId = '';
+      let parsedCourseCode = '';
+      let parsedSession: number | null = null;
+
+      if (trimmed.startsWith('athena://') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        try {
+          const url = new URL(trimmed);
+          parsedCourseId = url.searchParams.get('courseId') ?? '';
+          parsedCourseCode =
+            url.searchParams.get('courseCode') ?? url.searchParams.get('code') ?? '';
+          const sParam = url.searchParams.get('session');
+          if (sParam && Number.isFinite(Number(sParam))) {
+            parsedSession = Math.max(1, Math.round(Number(sParam)));
+          }
+        } catch {
+          // Fall through to plain token matching
+        }
+      } else if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as {
+            courseId?: string;
+            courseCode?: string;
+            code?: string;
+            session?: number;
+          };
+          parsedCourseId = typeof parsed.courseId === 'string' ? parsed.courseId : '';
+          parsedCourseCode =
+            typeof parsed.courseCode === 'string'
+              ? parsed.courseCode
+              : typeof parsed.code === 'string'
+              ? parsed.code
+              : '';
+          if (typeof parsed.session === 'number' && Number.isFinite(parsed.session)) {
+            parsedSession = Math.max(1, Math.round(parsed.session));
+          }
+        } catch {
+          // Fall through to plain token matching
+        }
+      } else {
+        const [token, sessionPart] = trimmed.split(/[:#]/);
+        parsedCourseId = token.trim();
+        parsedCourseCode = token.trim();
+        if (sessionPart && Number.isFinite(Number(sessionPart))) {
+          parsedSession = Math.max(1, Math.round(Number(sessionPart)));
+        }
+      }
+
+      const norm = (val: string) => val.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      const idNorm = norm(parsedCourseId);
+      const codeNorm = norm(parsedCourseCode);
+
+      const matchedCourse = courses.find((c) => {
+        if (parsedCourseId && c.id.toLowerCase() === parsedCourseId.trim().toLowerCase()) {
+          return true;
+        }
+        if (parsedCourseCode && c.code.toLowerCase() === parsedCourseCode.trim().toLowerCase()) {
+          return true;
+        }
+        return (idNorm && norm(c.id) === idNorm) || (codeNorm && norm(c.code) === codeNorm);
+      });
+
+      if (!matchedCourse) {
+        return {
+          ok: false,
+          error: 'QR code does not match any active course in the catalog.',
+        };
+      }
+
+      const target = enrollments.find(
+        (e) => e.studentId === currentUser.id && e.courseId === matchedCourse.id
+      );
+      if (!target) {
+        return {
+          ok: false,
+          error: `You are not currently enrolled in ${matchedCourse.code}.`,
+        };
+      }
+
+      const sessionNum = parsedSession ?? activeSessionNumbers[matchedCourse.id] ?? 17;
+      const rollKey = `${matchedCourse.id}::${sessionNum}::${target.id}`;
+      const prevStatus = currentRollCall[rollKey];
+
+      if (prevStatus === 'present') {
+        return {
+          ok: false,
+          error: `Already checked in for ${matchedCourse.code} · Session #${sessionNum}.`,
+        };
+      }
+
+      const nextTotal =
+        prevStatus === 'absent'
+          ? target.totalSessions
+          : Math.min(200, target.totalSessions + 1);
+      const nextAttended = Math.min(nextTotal, target.sessionsAttended + 1);
+
+      setCurrentRollCall((prev) => ({ ...prev, [rollKey]: 'present' }));
+      setEnrollments((prev) =>
+        prev.map((enr) =>
+          enr.id === target.id
+            ? { ...enr, sessionsAttended: nextAttended, totalSessions: nextTotal }
+            : enr
+        )
+      );
+
+      if (firebaseUser) {
+        const studentUid = target.studentUid ?? sanitizeId(firebaseUser.uid);
+        const lecturerUid = target.lecturerUid ?? matchedCourse.lecturerUid ?? studentUid;
+        const attId = sanitizeId(`att-${target.id}`);
+
+        try {
+          await updateDoc(doc(db, 'enrollments', target.id), {
+            sessionsAttended: nextAttended,
+            totalSessions: nextTotal,
+            updatedAt: serverTimestamp(),
+          });
+
+          const attRef = doc(db, 'attendance', attId);
+          const attSnap = await getDoc(attRef);
+          if (attSnap.exists()) {
+            await updateDoc(attRef, {
+              sessionsAttended: nextAttended,
+              totalSessions: nextTotal,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(attRef, {
+              id: attId,
+              enrollmentId: target.id,
+              studentId: target.studentId,
+              studentUid,
+              courseId: target.courseId,
+              lecturerUid,
+              sessionsAttended: nextAttended,
+              totalSessions: nextTotal,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `enrollments/${target.id}`);
+        }
+      }
+
+      return {
+        ok: true,
+        message: `Checked in to ${matchedCourse.code} — ${matchedCourse.title} (Session #${sessionNum}).`,
+      };
+    },
+    [currentUser, courses, enrollments, activeSessionNumbers, currentRollCall, firebaseUser]
+  );
 
   const updateSyllabusCompletion = useCallback(
     (courseId: string, value: number) => {
@@ -1928,6 +2147,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         toggleDarkMode,
         updateEnrollmentScore,
         markRollCall,
+        checkInWithQr,
         startNewSession,
         updateSyllabusCompletion,
         toggleSubmissionStatus,

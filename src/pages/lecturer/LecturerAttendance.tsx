@@ -1,11 +1,14 @@
-import React, { useMemo, useState } from 'react';
-import { Plus } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Plus, QrCode, X } from 'lucide-react';
+import QRCode from 'qrcode';
 import { useAcademic } from '../../context/AcademicContext';
 import {
   getAttendancePercentage,
   getMetricTextClass,
   getMetricTier,
   getTierLabel,
+  SWISS_EASE,
 } from '../../utils/metrics';
 
 export function LecturerAttendance() {
@@ -39,6 +42,32 @@ export function LecturerAttendance() {
   );
 
   const sessionNum = activeCourse ? activeSessionNumbers[activeCourse.id] ?? 17 : 17;
+  const [qrOpen, setQrOpen] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+
+  const qrPayload = useMemo(() => {
+    if (!activeCourse) return '';
+    return `athena://checkin?courseId=${encodeURIComponent(activeCourse.id)}&session=${sessionNum}`;
+  }, [activeCourse, sessionNum]);
+
+  useEffect(() => {
+    if (!qrOpen || !qrPayload) return;
+    let active = true;
+    void QRCode.toDataURL(qrPayload, {
+      margin: 2,
+      width: 260,
+      color: { dark: '#0A0A0A', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [qrOpen, qrPayload]);
 
   const roster = useMemo(() => {
     if (!activeCourse) return [];
@@ -90,14 +119,25 @@ export function LecturerAttendance() {
           </div>
 
           {activeCourse && (
-            <button
-              type="button"
-              onClick={() => startNewSession(activeCourse.id)}
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A] whitespace-nowrap shrink-0"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>New Session</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setQrOpen(true)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3.5 text-xs font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA] whitespace-nowrap shrink-0"
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                <span>Session QR</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => startNewSession(activeCourse.id)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A] whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New Session</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -187,6 +227,71 @@ export function LecturerAttendance() {
           </div>
         </div>
       )}
+
+      {/* Projectable Session QR Modal */}
+      <AnimatePresence>
+        {qrOpen && activeCourse && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.25, ease: SWISS_EASE }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
+            onClick={() => setQrOpen(false)}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 14 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -14 }}
+              transition={{ duration: 0.42, ease: SWISS_EASE }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-lg border border-[#E5E5E5] bg-white p-6 text-center dark:border-[#262626] dark:bg-[#141414]"
+            >
+              <div className="flex items-center justify-between border-b border-[#E5E5E5] pb-4 text-left dark:border-[#262626]">
+                <div>
+                  <span className="font-mono-tabular text-xs font-medium text-[#737373] dark:text-[#A3A3A3]">
+                    {activeCourse.code} · Session #{sessionNum}
+                  </span>
+                  <h2 className="font-display text-base font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+                    Lecture Check-In QR
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQrOpen(false)}
+                  aria-label="Close session QR"
+                  className="rounded-lg p-1.5 text-[#737373] hover:bg-black/5 hover:text-[#0A0A0A] dark:hover:bg-white/10 dark:hover:text-[#FAFAFA]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-5 flex justify-center">
+                <div className="rounded-lg border border-[#E5E5E5] bg-white p-3 dark:border-[#262626]">
+                  {qrDataUrl ? (
+                    <img
+                      src={qrDataUrl}
+                      alt={`Check-in QR code for ${activeCourse.code} Session ${sessionNum}`}
+                      className="h-56 w-56"
+                    />
+                  ) : (
+                    <div className="flex h-56 w-56 items-center justify-center text-xs text-[#737373]">
+                      Generating QR...
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <p className="mt-4 text-xs text-[#737373] dark:text-[#A3A3A3]">
+                Students scan this code from Attendance → Scan Lecture QR
+              </p>
+              <div className="mt-2 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-1.5 font-mono-tabular text-[11px] text-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]">
+                {activeCourse.code}:{sessionNum}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
