@@ -1,10 +1,10 @@
 apply plugin: 'com.android.application'
 
 android {
-    namespace = "edu.ethos.academic"
+    namespace = "edu.athena.academic"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "edu.ethos.academic"
+        applicationId "edu.athena.academic"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
