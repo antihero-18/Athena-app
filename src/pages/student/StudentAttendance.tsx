@@ -1,7 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { motion } from 'framer-motion';
 import jsQR from 'jsqr';
-import { Camera, CheckCircle2, QrCode, RefreshCw, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  FilePlus2,
+  QrCode,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { ModalDialog } from '../../components/ModalDialog';
+import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/SwissMotion';
 import { useAcademic } from '../../context/AcademicContext';
 import {
   getAttendancePercentage,
@@ -9,13 +19,21 @@ import {
   getMetricTextClass,
   getMetricTier,
   getTierLabel,
-  SWISS_EASE,
 } from '../../utils/metrics';
 
 type CameraState = 'idle' | 'initializing' | 'scanning' | 'error';
 
 export function StudentAttendance() {
-  const { currentUser, courses, enrollments, users, thresholds, checkInWithQr } = useAcademic();
+  const {
+    currentUser,
+    courses,
+    enrollments,
+    excusedRequests,
+    users,
+    thresholds,
+    checkInWithQr,
+    submitExcusedRequest,
+  } = useAcademic();
 
   const [scannerOpen, setScannerOpen] = useState(false);
   const [cameraState, setCameraState] = useState<CameraState>('idle');
@@ -29,6 +47,15 @@ export function StudentAttendance() {
     type: 'ok' | 'error';
     text: string;
   } | null>(null);
+  const [warningDismissed, setWarningDismissed] = useState(false);
+
+  // Excused Absence Modal state
+  const [excusedOpen, setExcusedOpen] = useState(false);
+  const [excEnrId, setExcEnrId] = useState('');
+  const [excDate, setExcDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [excReason, setExcReason] = useState('');
+  const [excAttachment, setExcAttachment] = useState('');
+  const [submittingExcused, setSubmittingExcused] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -39,7 +66,7 @@ export function StudentAttendance() {
   const records = useMemo(() => {
     if (!currentUser) return [];
     return enrollments
-      .filter((e) => e.studentId === currentUser.id)
+      .filter((e) => e.studentId === currentUser.id && e.status === 'enrolled')
       .map((e) => {
         const course = courses.find((c) => c.id === e.courseId);
         const lecturer = users.find((u) => u.id === course?.lecturerId);
@@ -49,6 +76,16 @@ export function StudentAttendance() {
       })
       .filter((r) => r.course !== undefined);
   }, [currentUser, enrollments, courses, users, thresholds]);
+
+  const myExcusedRequests = useMemo(
+    () => (currentUser ? excusedRequests.filter((r) => r.studentId === currentUser.id) : []),
+    [excusedRequests, currentUser]
+  );
+
+  const lowAttendanceCourses = useMemo(
+    () => records.filter((r) => r.pct < thresholds.passAttendance),
+    [records, thresholds.passAttendance]
+  );
 
   const totalAttended = records.reduce((s, r) => s + r.enrollment.sessionsAttended, 0);
   const totalSessions = records.reduce((s, r) => s + r.enrollment.totalSessions, 0);
@@ -190,6 +227,28 @@ export function StudentAttendance() {
     await handleDecodedPayload(manualCode);
   };
 
+  const handleExcusedSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetEnrId = excEnrId || records[0]?.enrollment.id;
+    if (!targetEnrId || submittingExcused) return;
+    setSubmittingExcused(true);
+    const res = await submitExcusedRequest({
+      enrollmentId: targetEnrId,
+      sessionDate: excDate,
+      reason: excReason,
+      attachmentName: excAttachment.trim() || undefined,
+    });
+    setSubmittingExcused(false);
+    if (res.ok) {
+      setExcusedOpen(false);
+      setExcReason('');
+      setExcAttachment('');
+      setPageBanner({ type: 'ok', text: res.message ?? 'Excused absence request submitted.' });
+    } else {
+      setPageBanner({ type: 'error', text: res.error ?? 'Failed to submit excused request.' });
+    }
+  };
+
   return (
     <div className="space-y-8">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -203,8 +262,25 @@ export function StudentAttendance() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <button
+          <motion.button
             type="button"
+            whileTap={{ scale: 0.98 }}
+            transition={SWISS_TAP_TRANSITION}
+            disabled={records.length === 0}
+            onClick={() => {
+              setExcEnrId(records[0]?.enrollment.id ?? '');
+              setExcusedOpen(true);
+            }}
+            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3.5 text-xs font-medium text-[#0A0A0A] hover:border-[#0A0A0A] disabled:opacity-40 dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
+          >
+            <FilePlus2 className="h-3.5 w-3.5" />
+            <span>Request Excused Absence</span>
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.98 }}
+            transition={SWISS_TAP_TRANSITION}
             onClick={() => {
               setPageBanner(null);
               setScannerOpen(true);
@@ -213,7 +289,7 @@ export function StudentAttendance() {
           >
             <QrCode className="h-4 w-4" />
             <span>Scan Lecture QR</span>
-          </button>
+          </motion.button>
 
           <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-4 py-2 dark:border-[#262626] dark:bg-[#141414]">
             <span className="text-xs text-[#737373] dark:text-[#A3A3A3]">Aggregate: </span>
@@ -233,8 +309,38 @@ export function StudentAttendance() {
         </div>
       </div>
 
+      {/* Early-Warning Low Attendance Banner */}
+      {!warningDismissed && lowAttendanceCourses.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-lg border border-[#DC2626]/35 bg-[#DC2626]/5 p-4 text-xs text-[#DC2626]"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <p className="font-semibold">
+                Attendance Early-Warning Alert ({lowAttendanceCourses.length} course
+                {lowAttendanceCourses.length === 1 ? '' : 's'} below {thresholds.passAttendance}%)
+              </p>
+              <p className="mt-0.5 text-[#737373] dark:text-[#A3A3A3]">
+                {lowAttendanceCourses.map((r) => `${r.course!.code} (${r.pct}%)`).join(', ')}. Submit documentation for excused absences or check in promptly.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setWarningDismissed(true)}
+            aria-label="Dismiss early warning alert"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md hover:bg-[#DC2626]/10"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {pageBanner && (
         <div
+          role={pageBanner.type === 'error' ? 'alert' : 'status'}
           className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 text-xs font-medium ${
             pageBanner.type === 'ok'
               ? 'border-[#16A34A]/30 bg-[#16A34A]/5 text-[#16A34A] dark:border-[#3B6824]/40 dark:bg-[#254117]/20 dark:text-[#3B6824]'
@@ -249,7 +355,7 @@ export function StudentAttendance() {
             type="button"
             onClick={() => setPageBanner(null)}
             aria-label="Dismiss notification"
-            className="rounded p-0.5 opacity-70 hover:opacity-100"
+            className="flex h-7 w-7 items-center justify-center rounded opacity-70 hover:opacity-100"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -257,210 +363,314 @@ export function StudentAttendance() {
       )}
 
       {/* Course Breakdown List */}
-      <div className="space-y-4">
-        {records.map(({ enrollment, course, lecturer, pct, tier }) => {
-          const barTipColor =
-            tier === 'good'
-              ? 'bg-[#16A34A] dark:bg-[#254117]'
-              : tier === 'average'
-              ? 'bg-[#737373]'
-              : 'bg-[#DC2626]';
+      <SwissGrid className="space-y-4">
+        {records.length === 0 ? (
+          <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-10 text-center text-sm text-[#737373] dark:border-[#262626] dark:bg-[#141414]">
+            No active enrolled courses found.
+          </SwissItem>
+        ) : (
+          records.map(({ enrollment, course, lecturer, pct, tier }) => {
+            const barTipColor =
+              tier === 'good'
+                ? 'bg-[#16A34A] dark:bg-[#254117]'
+                : tier === 'average'
+                ? 'bg-[#737373]'
+                : 'bg-[#DC2626]';
 
-          return (
-            <div
-              key={enrollment.id}
-              className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]"
-            >
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <div className="flex items-center gap-2 text-xs text-[#737373] dark:text-[#A3A3A3]">
-                    <span className="font-mono-tabular font-medium text-[#0A0A0A] dark:text-[#FAFAFA]">
-                      {course!.code}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{lecturer?.name}</span>
+            return (
+              <SwissItem
+                key={enrollment.id}
+                className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]"
+              >
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs text-[#737373] dark:text-[#A3A3A3]">
+                      <span className="font-mono-tabular font-medium text-[#0A0A0A] dark:text-[#FAFAFA]">
+                        {course!.code}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{lecturer?.name}</span>
+                    </div>
+                    <h2 className="mt-1 font-display text-lg font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+                      {course!.title}
+                    </h2>
                   </div>
-                  <h2 className="mt-1 font-display text-lg font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
-                    {course!.title}
-                  </h2>
-                </div>
 
-                <div className="flex items-center gap-4">
-                  <div className="text-right">
-                    <div
-                      className={`font-mono-tabular text-3xl font-semibold leading-none ${getMetricTextClass(
+                  <div className="flex items-center gap-4">
+                    <div className="text-right">
+                      <div
+                        className={`font-mono-tabular text-3xl font-semibold leading-none ${getMetricTextClass(
+                          pct,
+                          'attendance',
+                          thresholds
+                        )}`}
+                      >
+                        {pct}%
+                      </div>
+                      <p className="mt-1 font-mono-tabular text-xs text-[#737373] dark:text-[#A3A3A3]">
+                        {enrollment.sessionsAttended} / {enrollment.totalSessions} sessions
+                      </p>
+                    </div>
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap ${getMetricBadgeBgClass(
                         pct,
                         'attendance',
                         thresholds
                       )}`}
                     >
-                      {pct}%
-                    </div>
-                    <p className="mt-1 font-mono-tabular text-xs text-[#737373] dark:text-[#A3A3A3]">
-                      {enrollment.sessionsAttended} / {enrollment.totalSessions} sessions
-                    </p>
+                      {getTierLabel(tier, 'attendance')}
+                    </span>
                   </div>
+                </div>
+
+                {/* Minimalist monochrome bar tipped with semantic color */}
+                <div className="mt-5">
+                  <div className="relative h-2 w-full overflow-hidden rounded-full bg-[#E5E5E5] dark:bg-[#262626]">
+                    <div
+                      className="relative h-full rounded-full bg-[#0A0A0A] transition-all duration-300 dark:bg-[#FAFAFA]"
+                      style={{ width: `${pct}%` }}
+                    >
+                      <span
+                        className={`absolute right-0 top-0 bottom-0 w-3 rounded-r-full ${barTipColor}`}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </SwissItem>
+            );
+          })
+        )}
+      </SwissGrid>
+
+      {/* Excused Absence Requests Status */}
+      {myExcusedRequests.length > 0 && (
+        <section aria-label="Excused Absence Requests" className="space-y-3">
+          <h2 className="font-display text-base font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+            Excused Absence Requests ({myExcusedRequests.length})
+          </h2>
+          <SwissGrid className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {myExcusedRequests.map((req) => (
+              <SwissItem
+                key={req.id}
+                className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-4 text-xs dark:border-[#262626] dark:bg-[#141414]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-tabular font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+                    {req.courseCode} · {req.sessionDate}
+                  </span>
                   <span
-                    className={`rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap ${getMetricBadgeBgClass(
-                      pct,
-                      'attendance',
-                      thresholds
-                    )}`}
+                    className={`rounded border px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                      req.status === 'approved'
+                        ? 'border-[#16A34A]/40 text-[#16A34A] dark:text-[#3B6824]'
+                        : req.status === 'denied'
+                        ? 'border-[#DC2626]/40 text-[#DC2626]'
+                        : 'border-[#737373]/40 text-[#737373]'
+                    }`}
                   >
-                    {getTierLabel(tier, 'attendance')}
+                    {req.status}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[#737373] dark:text-[#A3A3A3]">{req.reason}</p>
+                {req.reviewerNote && (
+                  <p className="mt-2 border-t border-[#E5E5E5] pt-2 text-[11px] text-[#0A0A0A] dark:border-[#262626] dark:text-[#FAFAFA]">
+                    Instructor Decision: {req.reviewerNote}
+                  </p>
+                )}
+              </SwissItem>
+            ))}
+          </SwissGrid>
+        </section>
+      )}
+
+      {/* Camera QR Check-In ModalDialog */}
+      <ModalDialog
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        title="Lecture QR Check-In"
+        subtitle="Point your camera at the lecturer's signed session QR code"
+        maxWidthClass="max-w-md"
+      >
+        <div>
+          <div className="relative aspect-square w-full overflow-hidden rounded-lg border border-[#E5E5E5] bg-[#0A0A0A] dark:border-[#262626]">
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              autoPlay
+              className={`h-full w-full object-cover ${
+                cameraState === 'scanning' ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+            <canvas ref={canvasRef} className="hidden" />
+
+            {cameraState === 'scanning' && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-10">
+                <div className="relative h-full w-full">
+                  <span className="absolute left-0 top-0 h-5 w-5 border-l-2 border-t-2 border-white" />
+                  <span className="absolute right-0 top-0 h-5 w-5 border-r-2 border-t-2 border-white" />
+                  <span className="absolute bottom-0 left-0 h-5 w-5 border-b-2 border-l-2 border-white" />
+                  <span className="absolute bottom-0 right-0 h-5 w-5 border-b-2 border-r-2 border-white" />
+                  <span className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/70 px-2.5 py-0.5 font-mono-tabular text-[10px] font-medium text-white backdrop-blur-sm">
+                    SCANNING
                   </span>
                 </div>
               </div>
+            )}
 
-              {/* Minimalist monochrome bar tipped with semantic color */}
-              <div className="mt-5">
-                <div className="relative h-2 w-full overflow-hidden rounded-full bg-[#E5E5E5] dark:bg-[#262626]">
-                  <div
-                    className="relative h-full rounded-full bg-[#0A0A0A] transition-all duration-300 dark:bg-[#FAFAFA]"
-                    style={{ width: `${pct}%` }}
-                  >
-                    <span
-                      className={`absolute right-0 top-0 bottom-0 w-3 rounded-r-full ${barTipColor}`}
-                    />
-                  </div>
-                </div>
+            {cameraState === 'initializing' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-[#A3A3A3]">
+                <Camera className="h-6 w-6 animate-pulse text-white" />
+                <span>Initializing device camera...</span>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            )}
 
-      {/* Camera QR Check-In Modal */}
-      <AnimatePresence>
-        {scannerOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.25, ease: SWISS_EASE }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
-            onClick={() => setScannerOpen(false)}
-          >
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -14 }}
-              transition={{ duration: 0.42, ease: SWISS_EASE }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-lg border border-[#E5E5E5] bg-white p-6 dark:border-[#262626] dark:bg-[#141414]"
-            >
-              <div className="flex items-center justify-between border-b border-[#E5E5E5] pb-4 dark:border-[#262626]">
-                <div>
-                  <h2 className="font-display text-lg font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
-                    Lecture QR Check-In
-                  </h2>
-                  <p className="mt-0.5 text-xs text-[#737373] dark:text-[#A3A3A3]">
-                    Point your camera at the lecturer&apos;s session QR code
-                  </p>
-                </div>
-                <button
+            {cameraState === 'error' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
+                <Camera className="h-6 w-6 text-[#DC2626]" />
+                <p className="text-xs text-[#FAFAFA]">{cameraError}</p>
+                <motion.button
                   type="button"
-                  onClick={() => setScannerOpen(false)}
-                  aria-label="Close scanner"
-                  className="rounded-lg p-1.5 text-[#737373] hover:bg-black/5 hover:text-[#0A0A0A] dark:hover:bg-white/10 dark:hover:text-[#FAFAFA]"
+                  whileTap={{ scale: 0.98 }}
+                  transition={SWISS_TAP_TRANSITION}
+                  onClick={() => void startCamera()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/25 px-3 text-xs font-medium text-white hover:border-white"
                 >
-                  <X className="h-4 w-4" />
-                </button>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Retry Camera</span>
+                </motion.button>
               </div>
+            )}
+          </div>
 
-              {/* Camera Viewfinder */}
-              <div className="relative mt-5 aspect-square w-full overflow-hidden rounded-lg border border-[#E5E5E5] bg-[#0A0A0A] dark:border-[#262626]">
-                <video
-                  ref={videoRef}
-                  playsInline
-                  muted
-                  autoPlay
-                  className={`h-full w-full object-cover ${
-                    cameraState === 'scanning' ? 'opacity-100' : 'opacity-0'
-                  }`}
-                />
-                <canvas ref={canvasRef} className="hidden" />
+          {scanFeedback && (
+            <div
+              role="alert"
+              className={`mt-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+                scanFeedback.type === 'ok'
+                  ? 'border-[#16A34A]/30 bg-[#16A34A]/5 text-[#16A34A] dark:border-[#3B6824]/40 dark:bg-[#254117]/20 dark:text-[#3B6824]'
+                  : 'border-[#DC2626]/30 bg-[#DC2626]/5 text-[#DC2626]'
+              }`}
+            >
+              {scanFeedback.text}
+            </div>
+          )}
 
-                {/* Architectural Corner Target Reticle */}
-                {cameraState === 'scanning' && (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-10">
-                    <div className="relative h-full w-full">
-                      <span className="absolute left-0 top-0 h-5 w-5 border-l-2 border-t-2 border-white" />
-                      <span className="absolute right-0 top-0 h-5 w-5 border-r-2 border-t-2 border-white" />
-                      <span className="absolute bottom-0 left-0 h-5 w-5 border-b-2 border-l-2 border-white" />
-                      <span className="absolute bottom-0 right-0 h-5 w-5 border-b-2 border-r-2 border-white" />
-                      <span className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/70 px-2.5 py-0.5 font-mono-tabular text-[10px] font-medium text-white backdrop-blur-sm">
-                        SCANNING
-                      </span>
-                    </div>
-                  </div>
-                )}
+          <form
+            onSubmit={handleManualSubmit}
+            className="mt-4 border-t border-[#E5E5E5] pt-4 dark:border-[#262626]"
+          >
+            <label
+              htmlFor="manual-qr-code"
+              className="mb-1.5 block text-xs font-medium text-[#737373] dark:text-[#A3A3A3]"
+            >
+              Or paste signed token / enter course code manually
+            </label>
+            <div className="flex gap-2">
+              <input
+                id="manual-qr-code"
+                type="text"
+                value={manualCode}
+                onChange={(e) => setManualCode(e.target.value)}
+                placeholder={records[0]?.course ? `e.g. ${records[0].course.code}` : 'e.g. CS-301'}
+                className="h-9 min-w-0 flex-1 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 font-mono-tabular text-xs text-[#0A0A0A] placeholder:text-[#A3A3A3] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:placeholder:text-[#525252] dark:focus:border-[#FAFAFA]"
+              />
+              <motion.button
+                type="submit"
+                whileTap={{ scale: 0.98 }}
+                transition={SWISS_TAP_TRANSITION}
+                className="h-9 shrink-0 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
+              >
+                Check In
+              </motion.button>
+            </div>
+          </form>
+        </div>
+      </ModalDialog>
 
-                {cameraState === 'initializing' && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-[#A3A3A3]">
-                    <Camera className="h-6 w-6 animate-pulse text-white" />
-                    <span>Initializing device camera...</span>
-                  </div>
-                )}
-
-                {cameraState === 'error' && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
-                    <Camera className="h-6 w-6 text-[#DC2626]" />
-                    <p className="text-xs text-[#FAFAFA]">{cameraError}</p>
-                    <button
-                      type="button"
-                      onClick={() => void startCamera()}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/25 px-3 text-xs font-medium text-white hover:border-white"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      <span>Retry Camera</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {scanFeedback && (
-                <div
-                  role="alert"
-                  className={`mt-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
-                    scanFeedback.type === 'ok'
-                      ? 'border-[#16A34A]/30 bg-[#16A34A]/5 text-[#16A34A] dark:border-[#3B6824]/40 dark:bg-[#254117]/20 dark:text-[#3B6824]'
-                      : 'border-[#DC2626]/30 bg-[#DC2626]/5 text-[#DC2626]'
-                  }`}
-                >
-                  {scanFeedback.text}
-                </div>
-              )}
-
-              {/* Manual Session Code Fallback */}
-              <form onSubmit={handleManualSubmit} className="mt-4 border-t border-[#E5E5E5] pt-4 dark:border-[#262626]">
-                <label
-                  htmlFor="manual-qr-code"
-                  className="mb-1.5 block text-xs font-medium text-[#737373] dark:text-[#A3A3A3]"
-                >
-                  Or enter course / session code manually
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    id="manual-qr-code"
-                    type="text"
-                    value={manualCode}
-                    onChange={(e) => setManualCode(e.target.value)}
-                    placeholder={records[0]?.course ? `e.g. ${records[0].course.code}` : 'e.g. CS-301'}
-                    className="h-9 min-w-0 flex-1 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 font-mono-tabular text-xs text-[#0A0A0A] placeholder:text-[#A3A3A3] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:placeholder:text-[#525252] dark:focus:border-[#FAFAFA]"
-                  />
-                  <button
-                    type="submit"
-                    className="h-9 shrink-0 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
-                  >
-                    Check In
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Excused Absence Request ModalDialog */}
+      <ModalDialog
+        open={excusedOpen}
+        onClose={() => setExcusedOpen(false)}
+        title="Request Excused Absence"
+        subtitle="Submit medical or institutional documentation to your course lecturer"
+      >
+        <form onSubmit={handleExcusedSubmit} className="space-y-4">
+          <div>
+            <label htmlFor="exc-course" className="block text-xs font-medium text-[#737373]">
+              Enrolled Course
+            </label>
+            <select
+              id="exc-course"
+              value={excEnrId || records[0]?.enrollment.id || ''}
+              onChange={(e) => setExcEnrId(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-2 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]"
+            >
+              {records.map((r) => (
+                <option key={r.enrollment.id} value={r.enrollment.id}>
+                  {r.course!.code} — {r.course!.title}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="exc-date" className="block text-xs font-medium text-[#737373]">
+              Lecture Date
+            </label>
+            <input
+              id="exc-date"
+              type="date"
+              required
+              value={excDate}
+              onChange={(e) => setExcDate(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-2 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]"
+            />
+          </div>
+          <div>
+            <label htmlFor="exc-reason" className="block text-xs font-medium text-[#737373]">
+              Reason for Absence
+            </label>
+            <textarea
+              id="exc-reason"
+              rows={3}
+              required
+              minLength={5}
+              value={excReason}
+              onChange={(e) => setExcReason(e.target.value)}
+              placeholder="Medical, athletic travel, or approved academic conference details..."
+              className="mt-1 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-2 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]"
+            />
+          </div>
+          <div>
+            <label htmlFor="exc-doc" className="block text-xs font-medium text-[#737373]">
+              Supporting Document Reference (optional)
+            </label>
+            <input
+              id="exc-doc"
+              type="text"
+              value={excAttachment}
+              onChange={(e) => setExcAttachment(e.target.value)}
+              placeholder="e.g., medical-note-2026-11.pdf"
+              className="mt-1 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-2 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setExcusedOpen(false)}
+              className="min-h-[36px] rounded-lg border border-[#E5E5E5] px-3 py-1.5 text-xs font-medium text-[#737373] dark:border-[#262626]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submittingExcused}
+              className="min-h-[36px] rounded-lg bg-[#0A0A0A] px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
+            >
+              {submittingExcused ? 'Submitting…' : 'Submit Request'}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
     </div>
   );
 }

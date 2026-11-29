@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Minus } from 'lucide-react';
+import { SwissGrid, SwissItem } from '../../components/SwissMotion';
 import { useAcademic } from '../../context/AcademicContext';
 import { Department } from '../../types/academic';
 import {
@@ -31,12 +33,32 @@ const DEPARTMENTS: Department[] = [
 ];
 
 export function AdminAnalytics() {
-  const { enrollments, courses, thresholds, darkMode } = useAcademic();
+  const { enrollments, courses, users, thresholds, darkMode } = useAcademic();
   const [hoveredBucket, setHoveredBucket] = useState<string | null>(null);
 
-  const allAverages = useMemo(
-    () => enrollments.map((e) => computeCourseAverage(e.scores)),
+  const activeEnrollments = useMemo(
+    () =>
+      enrollments.filter((e) => e.status === 'enrolled' || e.status === 'completed'),
     [enrollments]
+  );
+
+  const funnelStats = useMemo(() => {
+    const enrolled = enrollments.filter((e) => e.status === 'enrolled').length;
+    const waitlisted = enrollments.filter((e) => e.status === 'waitlisted').length;
+    const completed = enrollments.filter((e) => e.status === 'completed').length;
+    const droppedOrWithdrawn = enrollments.filter(
+      (e) => e.status === 'dropped' || e.status === 'withdrawn'
+    ).length;
+    return { enrolled, waitlisted, completed, droppedOrWithdrawn };
+  }, [enrollments]);
+
+  const allAverages = useMemo(
+    () =>
+      activeEnrollments.map((e) => {
+        const course = courses.find((c) => c.id === e.courseId);
+        return computeCourseAverage(e.scores, course?.weights, course?.dropLowestLab);
+      }),
+    [activeEnrollments, courses]
   );
 
   const bucketData = useMemo(() => {
@@ -74,12 +96,14 @@ export function AdminAnalytics() {
   const departmentStats = useMemo(() => {
     return DEPARTMENTS.map((dept) => {
       const ids = new Set(courses.filter((c) => c.department === dept).map((c) => c.id));
-      const deptEnrs = enrollments.filter((e) => ids.has(e.courseId));
+      const deptEnrs = activeEnrollments.filter((e) => ids.has(e.courseId));
       const meanGrade =
         deptEnrs.length > 0
           ? Math.round(
-              deptEnrs.reduce((s, e) => s + computeCourseAverage(e.scores), 0) /
-                deptEnrs.length
+              deptEnrs.reduce((s, e) => {
+                const c = courses.find((cr) => cr.id === e.courseId);
+                return s + computeCourseAverage(e.scores, c?.weights, c?.dropLowestLab);
+              }, 0) / deptEnrs.length
             )
           : 0;
       const meanAtt =
@@ -99,7 +123,19 @@ export function AdminAnalytics() {
         gradeColor: getMetricColor(meanGrade, 'grade', thresholds, darkMode),
       };
     });
-  }, [courses, enrollments, thresholds, darkMode]);
+  }, [courses, activeEnrollments, thresholds, darkMode]);
+
+  const chronicAbsenteeism = useMemo(() => {
+    return activeEnrollments
+      .map((e) => {
+        const pct = getAttendancePercentage(e.sessionsAttended, e.totalSessions);
+        const student = users.find((u) => u.id === e.studentId);
+        const course = courses.find((c) => c.id === e.courseId);
+        return { enrollment: e, pct, student, course };
+      })
+      .filter((r) => r.pct < thresholds.passAttendance && r.student && r.course)
+      .sort((a, b) => a.pct - b.pct);
+  }, [activeEnrollments, users, courses, thresholds.passAttendance]);
 
   return (
     <div className="space-y-8">
@@ -108,16 +144,46 @@ export function AdminAnalytics() {
           Institutional Analytics
         </h1>
         <p className="mt-1 text-sm text-[#737373] dark:text-[#A3A3A3]">
-          Grade distribution and departmental parity across {enrollments.length} course enrollments
+          Enrollment funnel, grade distribution, departmental parity, and chronic absenteeism across{' '}
+          {activeEnrollments.length} academic records
         </p>
       </div>
 
-      {/* Tier Summary Strip */}
-      <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
+      {/* Enrollment Funnel Strip */}
+      <SwissGrid className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-5 dark:border-[#262626] dark:bg-[#141414]">
+          <span className="text-xs font-medium text-[#737373]">Active Enrolled</span>
+          <div className="mt-2 font-mono-tabular text-3xl font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+            {funnelStats.enrolled}
+          </div>
+        </SwissItem>
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-5 dark:border-[#262626] dark:bg-[#141414]">
+          <span className="text-xs font-medium text-[#737373]">Waitlisted Queue</span>
+          <div className="mt-2 font-mono-tabular text-3xl font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+            {funnelStats.waitlisted}
+          </div>
+        </SwissItem>
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-5 dark:border-[#262626] dark:bg-[#141414]">
+          <span className="text-xs font-medium text-[#737373]">Completed Terms</span>
+          <div className="mt-2 font-mono-tabular text-3xl font-semibold text-[#16A34A] dark:text-[#3B6824]">
+            {funnelStats.completed}
+          </div>
+        </SwissItem>
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-5 dark:border-[#262626] dark:bg-[#141414]">
+          <span className="text-xs font-medium text-[#737373]">Dropped / Withdrawn</span>
+          <div className="mt-2 font-mono-tabular text-3xl font-semibold text-[#737373]">
+            {funnelStats.droppedOrWithdrawn}
+          </div>
+        </SwissItem>
+      </SwissGrid>
+
+      {/* Tier Summary Strip with Non-Color Status Icons */}
+      <SwissGrid className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#737373] dark:text-[#A3A3A3]">
-              Above Average (≥{thresholds.goodGrade})
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#737373] dark:text-[#A3A3A3]">
+              <CheckCircle2 className="h-3.5 w-3.5 text-[#16A34A] dark:text-[#3B6824]" />
+              <span>Above Average (≥{thresholds.goodGrade})</span>
             </span>
             <span className="rounded-full bg-[#16A34A] dark:bg-[#254117] px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-white">
               {tierSummary.goodPct}%
@@ -129,12 +195,15 @@ export function AdminAnalytics() {
           <p className="mt-1 text-xs text-[#737373] dark:text-[#A3A3A3]">
             Enrollments meeting honors standard
           </p>
-        </div>
+        </SwissItem>
 
-        <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#737373] dark:text-[#A3A3A3]">
-              Average ({thresholds.passGrade}–{thresholds.goodGrade - 1})
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#737373] dark:text-[#A3A3A3]">
+              <Minus className="h-3.5 w-3.5 text-[#737373]" />
+              <span>
+                Average ({thresholds.passGrade}–{thresholds.goodGrade - 1})
+              </span>
             </span>
             <span className="rounded-full bg-[#737373] px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-white">
               {tierSummary.avgPct}%
@@ -146,12 +215,13 @@ export function AdminAnalytics() {
           <p className="mt-1 text-xs text-[#737373] dark:text-[#A3A3A3]">
             Enrollments in nominal passing range
           </p>
-        </div>
+        </SwissItem>
 
-        <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#737373] dark:text-[#A3A3A3]">
-              Needs Attention (&lt;{thresholds.passGrade})
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#737373] dark:text-[#A3A3A3]">
+              <AlertTriangle className="h-3.5 w-3.5 text-[#DC2626]" />
+              <span>Needs Attention (&lt;{thresholds.passGrade})</span>
             </span>
             <span className="rounded-full bg-[#DC2626] px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-white">
               {tierSummary.badPct}%
@@ -163,13 +233,13 @@ export function AdminAnalytics() {
           <p className="mt-1 text-xs text-[#737373] dark:text-[#A3A3A3]">
             Enrollments below passing threshold
           </p>
-        </div>
-      </section>
+        </SwissItem>
+      </SwissGrid>
 
       {/* Custom SVG Charts Grid */}
-      <section className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <SwissGrid className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Chart 1: Grade Distribution SVG Bar Chart */}
-        <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
           <div className="mb-6 flex items-center justify-between">
             <div>
               <h2 className="font-display text-base font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
@@ -192,7 +262,6 @@ export function AdminAnalytics() {
             role="img"
             aria-label="Institution Grade Distribution Bar Chart"
           >
-            {/* Horizontal grid lines */}
             {[0, 0.25, 0.5, 0.75, 1].map((ratio, idx) => {
               const y = 190 - ratio * 155;
               return (
@@ -260,17 +329,17 @@ export function AdminAnalytics() {
               );
             })}
           </svg>
-        </div>
+        </SwissItem>
 
         {/* Chart 2: Department Mean Grade & Attendance Comparison SVG */}
-        <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
+        <SwissItem className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-6 dark:border-[#262626] dark:bg-[#141414]">
           <div className="mb-6 flex items-center justify-between">
             <div>
               <h2 className="font-display text-base font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
                 Department Mean vs. Attendance
               </h2>
               <p className="mt-0.5 text-xs text-[#737373] dark:text-[#A3A3A3]">
-                Mean Score (semantic bar) & Attendance % (monochrome bar)
+                Left Bar: Mean Score · Right Bar: Attendance %
               </p>
             </div>
           </div>
@@ -312,7 +381,6 @@ export function AdminAnalytics() {
 
               return (
                 <g key={d.department}>
-                  {/* Grade Bar (Semantic) */}
                   <rect
                     x={groupX}
                     y={190 - gradeH}
@@ -331,7 +399,6 @@ export function AdminAnalytics() {
                     {d.meanGrade}
                   </text>
 
-                  {/* Attendance Bar (Strict Monochrome #0A0A0A / #FAFAFA) */}
                   <rect
                     x={groupX + 36}
                     y={190 - attH}
@@ -362,6 +429,57 @@ export function AdminAnalytics() {
               );
             })}
           </svg>
+        </SwissItem>
+      </SwissGrid>
+
+      {/* Chronic Absenteeism Watchlist */}
+      <section className="space-y-4">
+        <div className="flex items-center justify-between border-b border-[#E5E5E5] pb-3 dark:border-[#262626]">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-[#DC2626]" />
+            <h2 className="font-display text-base font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+              Chronic Absenteeism Watchlist (&lt;{thresholds.passAttendance}%)
+            </h2>
+          </div>
+          <span className="font-mono-tabular text-xs text-[#737373]">
+            {chronicAbsenteeism.length} flagged enrollment
+            {chronicAbsenteeism.length === 1 ? '' : 's'}
+          </span>
+        </div>
+
+        <div className="overflow-hidden rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] dark:border-[#262626] dark:bg-[#141414]">
+          {chronicAbsenteeism.length === 0 ? (
+            <div className="px-6 py-10 text-center text-sm text-[#737373]">
+              No active enrollments currently fall below the {thresholds.passAttendance}% attendance floor.
+            </div>
+          ) : (
+            <SwissGrid className="divide-y divide-[#E5E5E5] dark:divide-[#262626]">
+              {chronicAbsenteeism.map((item) => (
+                <SwissItem
+                  key={item.enrollment.id}
+                  className="flex flex-col gap-2 px-6 py-4 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div>
+                    <div className="font-mono-tabular text-xs text-[#737373]">
+                      {item.course!.code} · {item.student!.academicId} · {item.student!.department}
+                    </div>
+                    <div className="mt-0.5 text-sm font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+                      {item.student!.name}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono-tabular text-xs text-[#737373]">
+                      {item.enrollment.sessionsAttended}/{item.enrollment.totalSessions} sessions
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#DC2626] px-2.5 py-0.5 font-mono-tabular text-xs font-semibold text-white">
+                      <AlertTriangle className="h-3 w-3" />
+                      {item.pct}%
+                    </span>
+                  </div>
+                </SwissItem>
+              ))}
+            </SwissGrid>
+          )}
         </div>
       </section>
     </div>

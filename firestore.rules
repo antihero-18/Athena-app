@@ -9,7 +9,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Global Hardened Helpers & Database-Backed Role Source of Truth
+    // Global Hardened Helpers & Database-Backed Role + Linked Identity
     // -------------------------------------------------------------------------
     function incoming() {
       return request.resource.data;
@@ -39,10 +39,20 @@ service cloud.firestore {
       return isVerified() && request.auth.token.email == 'edo.niyakha@gmail.com';
     }
 
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
     function getRole() {
-      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
-        : '';
+      return userDocExists() ? getUserData().role : '';
+    }
+
+    function getLinkedId() {
+      return userDocExists() && ('linkedId' in getUserData()) ? getUserData().linkedId : request.auth.uid;
     }
 
     function isAdmin() {
@@ -59,10 +69,30 @@ service cloud.firestore {
       return isVerified() && getRole() == 'student';
     }
 
+    function matchesStudentIdentity(studentUidVal, studentIdVal) {
+      return studentUidVal == request.auth.uid
+        || studentIdVal == request.auth.uid
+        || studentIdVal == getLinkedId();
+    }
+
+    function matchesLecturerIdentity(lecturerUidVal) {
+      return lecturerUidVal == request.auth.uid || lecturerUidVal == getLinkedId();
+    }
+
     function isAllowedInitialRole(email, role) {
       return (email == 'edo.niyakha@gmail.com' && role == 'admin')
         || (email.matches('.*@lecturer.*') && role == 'lecturer')
         || (role == 'student');
+    }
+
+    function matchesPendingClaim(data) {
+      return ('claimKey' in data)
+        && isValidId(data.claimKey)
+        && exists(/databases/$(database)/documents/pending_claims/$(data.claimKey))
+        && request.auth.token.email is string
+        && get(/databases/$(database)/documents/pending_claims/$(data.claimKey)).data.email == request.auth.token.email
+        && get(/databases/$(database)/documents/pending_claims/$(data.claimKey)).data.role == data.role
+        && get(/databases/$(database)/documents/pending_claims/$(data.claimKey)).data.userId == data.linkedId;
     }
 
     function isValidDepartment(dept) {
@@ -77,18 +107,40 @@ service cloud.firestore {
       return (val is int || val is float) && val >= 0 && val <= 100;
     }
 
+    function isValidEnrollmentStatus(st) {
+      return st is string && st in ['enrolled', 'waitlisted', 'dropped', 'withdrawn', 'completed'];
+    }
+
     // -------------------------------------------------------------------------
     // Validation Blueprints (Anti-Update-Gap)
     // -------------------------------------------------------------------------
     function isValidUserAccount(data) {
       return data.keys().hasAll(['uid', 'email', 'name', 'role', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'department', 'academicId', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'linkedId', 'email', 'name', 'role', 'department', 'academicId', 'creditsCompleted', 'claimKey', 'updatedAt'])
         && isValidId(data.uid)
+        && (!('linkedId' in data) || isValidId(data.linkedId))
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && isValidRole(data.role)
         && (!('department' in data) || isValidDepartment(data.department))
         && (!('academicId' in data) || (data.academicId is string && data.academicId.size() >= 3 && data.academicId.size() <= 32))
+        && (!('creditsCompleted' in data) || ((data.creditsCompleted is int || data.creditsCompleted is float) && data.creditsCompleted >= 0 && data.creditsCompleted <= 300))
+        && (!('claimKey' in data) || isValidId(data.claimKey))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPendingClaim(data) {
+      return data.keys().hasAll(['id', 'email', 'userId', 'name', 'role', 'department', 'academicId', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'email', 'userId', 'name', 'role', 'department', 'academicId', 'creditsCompleted', 'claimedByUid', 'updatedAt'])
+        && isValidId(data.id)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidId(data.userId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidRole(data.role)
+        && isValidDepartment(data.department)
+        && data.academicId is string && data.academicId.size() >= 3 && data.academicId.size() <= 32
+        && (!('creditsCompleted' in data) || ((data.creditsCompleted is int || data.creditsCompleted is float) && data.creditsCompleted >= 0 && data.creditsCompleted <= 300))
+        && (!('claimedByUid' in data) || isValidId(data.claimedByUid))
         && data.updatedAt is timestamp;
     }
 
@@ -125,21 +177,45 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAcademicTerm(data) {
+      return data.keys().hasAll(['id', 'code', 'name', 'status', 'startDate', 'endDate', 'registrationOpen', 'addDropDeadline', 'withdrawDeadline', 'gradeLockDeadline', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'code', 'name', 'status', 'startDate', 'endDate', 'registrationOpen', 'addDropDeadline', 'withdrawDeadline', 'gradeLockDeadline', 'updatedAt'])
+        && isValidId(data.id)
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 24
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.status is string && data.status in ['upcoming', 'active', 'archived']
+        && data.startDate is string && data.startDate.size() <= 32
+        && data.endDate is string && data.endDate.size() <= 32
+        && data.registrationOpen is string && data.registrationOpen.size() <= 32
+        && data.addDropDeadline is string && data.addDropDeadline.size() <= 32
+        && data.withdrawDeadline is string && data.withdrawDeadline.size() <= 32
+        && data.gradeLockDeadline is string && data.gradeLockDeadline.size() <= 32
+        && data.updatedAt is timestamp;
+    }
+
     function isValidCourse(data) {
-      return data.keys().hasAll(['id', 'code', 'title', 'department', 'credits', 'maxSeats', 'lecturerId', 'lecturerUid', 'syllabusCompletion', 'schedule', 'deadlines', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'code', 'title', 'department', 'credits', 'maxSeats', 'lecturerId', 'lecturerUid', 'syllabusCompletion', 'schedule', 'deadlines', 'updatedAt'])
+      return data.keys().hasAll(['id', 'code', 'title', 'department', 'termId', 'sectionCode', 'credits', 'maxSeats', 'lecturerId', 'lecturerUid', 'syllabusCompletion', 'schedule', 'deadlines', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'code', 'title', 'department', 'termId', 'sectionCode', 'credits', 'maxSeats', 'lecturerId', 'lecturerUid', 'syllabusCompletion', 'prerequisites', 'weights', 'dropLowestLab', 'gradesLocked', 'archived', 'modules', 'schedule', 'deadlines', 'updatedAt'])
         && isValidId(data.id)
         && data.code is string && data.code.size() >= 2 && data.code.size() <= 24
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
         && isValidDepartment(data.department)
+        && isValidId(data.termId)
+        && data.sectionCode is string && data.sectionCode.size() >= 1 && data.sectionCode.size() <= 24
         && (data.credits is int || data.credits is float) && data.credits >= 1 && data.credits <= 12
         && (data.maxSeats is int || data.maxSeats is float) && data.maxSeats >= 1 && data.maxSeats <= 500
         && isValidId(data.lecturerId)
         && isValidId(data.lecturerUid)
         && (data.syllabusCompletion is int || data.syllabusCompletion is float) && data.syllabusCompletion >= 0 && data.syllabusCompletion <= 100
+        && (!('prerequisites' in data) || (data.prerequisites is list && data.prerequisites.size() <= 10))
+        && (!('weights' in data) || data.weights is map)
+        && (!('dropLowestLab' in data) || data.dropLowestLab is bool)
+        && (!('gradesLocked' in data) || data.gradesLocked is bool)
+        && (!('archived' in data) || data.archived is bool)
+        && (!('modules' in data) || (data.modules is list && data.modules.size() <= 24))
         && data.schedule is list && data.schedule.size() <= 7
         && (data.schedule.size() == 0 || data.schedule[0] is map)
-        && data.deadlines is list && data.deadlines.size() <= 20
+        && data.deadlines is list && data.deadlines.size() <= 25
         && (data.deadlines.size() == 0 || data.deadlines[0] is map)
         && data.updatedAt is timestamp;
     }
@@ -155,14 +231,21 @@ service cloud.firestore {
     }
 
     function isValidEnrollment(data) {
-      return data.keys().hasAll(['id', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'scores', 'sessionsAttended', 'totalSessions', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'scores', 'sessionsAttended', 'totalSessions', 'updatedAt'])
+      return data.keys().hasAll(['id', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'termId', 'status', 'scores', 'sessionsAttended', 'totalSessions', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'termId', 'sectionCode', 'status', 'waitlistPosition', 'scores', 'hasScores', 'letterGrade', 'gradesLocked', 'sessionsAttended', 'totalSessions', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.studentId)
         && isValidId(data.studentUid)
         && isValidId(data.courseId)
         && isValidId(data.lecturerUid)
+        && isValidId(data.termId)
+        && (!('sectionCode' in data) || (data.sectionCode is string && data.sectionCode.size() <= 24))
+        && isValidEnrollmentStatus(data.status)
+        && (!('waitlistPosition' in data) || (data.waitlistPosition is int && data.waitlistPosition >= 0 && data.waitlistPosition <= 500))
         && isValidScoresMap(data.scores)
+        && (!('hasScores' in data) || data.hasScores is bool)
+        && (!('letterGrade' in data) || (data.letterGrade is string && data.letterGrade.size() <= 8))
+        && (!('gradesLocked' in data) || data.gradesLocked is bool)
         && (data.sessionsAttended is int || data.sessionsAttended is float) && data.sessionsAttended >= 0 && data.sessionsAttended <= 200
         && (data.totalSessions is int || data.totalSessions is float) && data.totalSessions >= 0 && data.totalSessions <= 200
         && data.sessionsAttended <= data.totalSessions
@@ -171,7 +254,7 @@ service cloud.firestore {
 
     function isValidGradeRecord(data) {
       return data.keys().hasAll(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'scores', 'average', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'scores', 'average', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'scores', 'average', 'letterGrade', 'locked', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.enrollmentId)
         && isValidId(data.studentId)
@@ -180,6 +263,8 @@ service cloud.firestore {
         && isValidId(data.lecturerUid)
         && isValidScoresMap(data.scores)
         && isValidScore(data.average)
+        && (!('letterGrade' in data) || (data.letterGrade is string && data.letterGrade.size() <= 8))
+        && (!('locked' in data) || data.locked is bool)
         && data.updatedAt is timestamp;
     }
 
@@ -198,9 +283,61 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAttendanceSession(data) {
+      return data.keys().hasAll(['id', 'courseId', 'lecturerUid', 'termId', 'sessionNumber', 'date', 'status', 'tokenNonce', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'courseId', 'lecturerUid', 'termId', 'sessionNumber', 'date', 'status', 'tokenNonce', 'expiresAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.courseId)
+        && isValidId(data.lecturerUid)
+        && isValidId(data.termId)
+        && data.sessionNumber is int && data.sessionNumber >= 1 && data.sessionNumber <= 300
+        && data.date is string && data.date.size() <= 32
+        && data.status is string && data.status in ['open', 'closed']
+        && data.tokenNonce is string && data.tokenNonce.size() >= 4 && data.tokenNonce.size() <= 128
+        && data.expiresAt is string && data.expiresAt.size() <= 64
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceReceipt(data) {
+      return data.keys().hasAll(['id', 'sessionId', 'enrollmentId', 'courseId', 'studentId', 'studentUid', 'lecturerUid', 'status', 'method', 'recordedAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'sessionId', 'enrollmentId', 'courseId', 'studentId', 'studentUid', 'lecturerUid', 'status', 'method', 'recordedAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.sessionId)
+        && isValidId(data.enrollmentId)
+        && isValidId(data.courseId)
+        && isValidId(data.studentId)
+        && isValidId(data.studentUid)
+        && isValidId(data.lecturerUid)
+        && data.status is string && data.status in ['present', 'absent', 'late', 'excused']
+        && data.method is string && data.method in ['qr', 'rollcall', 'excused_approval']
+        && data.recordedAt is string && data.recordedAt.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExcusedRequest(data) {
+      return data.keys().hasAll(['id', 'enrollmentId', 'courseId', 'courseCode', 'studentId', 'studentUid', 'lecturerUid', 'sessionDate', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'enrollmentId', 'courseId', 'courseCode', 'studentId', 'studentUid', 'lecturerUid', 'sessionDate', 'reason', 'attachmentName', 'status', 'reviewerNote', 'createdAt', 'reviewedAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.enrollmentId)
+        && isValidId(data.courseId)
+        && data.courseCode is string && data.courseCode.size() <= 24
+        && isValidId(data.studentId)
+        && isValidId(data.studentUid)
+        && isValidId(data.lecturerUid)
+        && data.sessionDate is string && data.sessionDate.size() <= 32
+        && data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 1000
+        && (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 200))
+        && data.status is string && data.status in ['pending', 'approved', 'denied']
+        && (!('reviewerNote' in data) || (data.reviewerNote is string && data.reviewerNote.size() <= 1000))
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64))
+        && data.updatedAt is timestamp;
+    }
+
     function isValidSubmission(data) {
       return data.keys().hasAll(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'deadlineId', 'status', 'submissionText', 'lecturerFeedback', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'deadlineId', 'status', 'submissionText', 'lecturerFeedback', 'submittedAt', 'reviewedAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'lecturerUid', 'deadlineId', 'status', 'submissionText', 'attachmentUrl', 'attachmentName', 'attemptCount', 'isLate', 'rubricScores', 'computedScore', 'lecturerFeedback', 'submittedAt', 'reviewedAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.enrollmentId)
         && isValidId(data.studentId)
@@ -210,10 +347,101 @@ service cloud.firestore {
         && isValidId(data.deadlineId)
         && data.status is string && data.status.size() <= 20 && data.status in ['Pending', 'Submitted', 'Reviewed']
         && data.submissionText is string && data.submissionText.size() <= 2000
+        && (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 500))
+        && (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 200))
+        && (!('attemptCount' in data) || (data.attemptCount is int && data.attemptCount >= 0 && data.attemptCount <= 20))
+        && (!('isLate' in data) || data.isLate is bool)
+        && (!('rubricScores' in data) || data.rubricScores is map)
+        && (!('computedScore' in data) || isValidScore(data.computedScore))
         && data.lecturerFeedback is string && data.lecturerFeedback.size() <= 2000
         && (!('submittedAt' in data) || (data.submittedAt is string && data.submittedAt.size() <= 64))
         && (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64))
         && data.updatedAt is timestamp;
+    }
+
+    function isValidFinancialInvoice(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentUid', 'termId', 'title', 'category', 'amountCents', 'status', 'issuedAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'studentId', 'studentUid', 'termId', 'title', 'category', 'amountCents', 'status', 'issuedAt', 'paidAt', 'receiptNumber', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.studentId)
+        && isValidId(data.studentUid)
+        && isValidId(data.termId)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.category is string && data.category in ['tuition', 'lab_fee', 'scholarship', 'payment']
+        && data.amountCents is int && data.amountCents >= -10000000 && data.amountCents <= 10000000
+        && data.status is string && data.status in ['due', 'paid', 'credited', 'waived']
+        && data.issuedAt is string && data.issuedAt.size() <= 32
+        && (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 32))
+        && (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 64))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHold(data) {
+      return data.keys().hasAll(['id', 'studentId', 'studentUid', 'type', 'title', 'reason', 'blocksRegistration', 'blocksTranscript', 'active', 'placedBy', 'placedAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'studentId', 'studentUid', 'type', 'title', 'reason', 'blocksRegistration', 'blocksTranscript', 'active', 'placedBy', 'placedAt', 'resolvedAt', 'resolvedBy', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.studentId)
+        && isValidId(data.studentUid)
+        && data.type is string && data.type in ['financial', 'academic', 'registrar', 'library']
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 500
+        && data.blocksRegistration is bool
+        && data.blocksTranscript is bool
+        && data.active is bool
+        && data.placedBy is string && data.placedBy.size() <= 120
+        && data.placedAt is string && data.placedAt.size() <= 64
+        && (!('resolvedAt' in data) || (data.resolvedAt is string && data.resolvedAt.size() <= 64))
+        && (!('resolvedBy' in data) || (data.resolvedBy is string && data.resolvedBy.size() <= 120))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdmission(data) {
+      return data.keys().hasAll(['id', 'applicantName', 'email', 'department', 'program', 'status', 'documentsVerified', 'appliedAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'applicantName', 'email', 'department', 'program', 'status', 'documentsVerified', 'appliedAt', 'reviewedBy', 'provisionedUserId', 'notes', 'updatedAt'])
+        && isValidId(data.id)
+        && data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidDepartment(data.department)
+        && data.program is string && data.program.size() >= 2 && data.program.size() <= 140
+        && data.status is string && data.status in ['Applied', 'Verified', 'Admitted', 'Enrolled', 'Declined']
+        && data.documentsVerified is map
+        && data.appliedAt is string && data.appliedAt.size() <= 64
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 120))
+        && (!('provisionedUserId' in data) || isValidId(data.provisionedUserId))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGradeOverride(data) {
+      return data.keys().hasAll(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'previousScores', 'newScores', 'reason', 'actorId', 'actorName', 'createdAt'])
+        && data.keys().hasOnly(['id', 'enrollmentId', 'studentId', 'studentUid', 'courseId', 'previousScores', 'newScores', 'reason', 'actorId', 'actorName', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.enrollmentId)
+        && isValidId(data.studentId)
+        && isValidId(data.studentUid)
+        && isValidId(data.courseId)
+        && isValidScoresMap(data.previousScores)
+        && isValidScoresMap(data.newScores)
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 1000
+        && isValidId(data.actorId)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorId', 'actorUid', 'actorName', 'action', 'targetId', 'targetLabel', 'previousValue', 'newValue', 'reason', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'actorUid', 'actorName', 'action', 'targetId', 'targetLabel', 'previousValue', 'newValue', 'reason', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.actorId)
+        && isValidId(data.actorUid)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 64
+        && isValidId(data.targetId)
+        && data.targetLabel is string && data.targetLabel.size() >= 1 && data.targetLabel.size() <= 160
+        && data.previousValue is string && data.previousValue.size() <= 500
+        && data.newValue is string && data.newValue.size() <= 500
+        && data.reason is string && data.reason.size() <= 1000
+        && data.createdAt is timestamp;
     }
 
     function isValidAnnouncement(data) {
@@ -226,7 +454,7 @@ service cloud.firestore {
         && isValidId(data.authorUid)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
         && data.authorRole is string && data.authorRole.size() <= 20 && data.authorRole in ['lecturer', 'admin']
-        && data.scope is string && data.scope.size() <= 20 && data.scope in ['all', 'department', 'course']
+        && data.scope is string && data.scope.size() <= 20 && data.scope in ['all', 'department', 'course', 'direct']
         && data.targetId is string && data.targetId.size() <= 128
         && data.priority is string && data.priority.size() <= 20 && data.priority in ['normal', 'urgent']
         && data.createdAt is timestamp
@@ -265,7 +493,7 @@ service cloud.firestore {
           && incoming().uid == request.auth.uid
           && request.auth.token.email is string
           && incoming().email == request.auth.token.email
-          && isAllowedInitialRole(request.auth.token.email, incoming().role)
+          && (matchesPendingClaim(incoming()) || isAllowedInitialRole(request.auth.token.email, incoming().role))
         )
       );
       allow update: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().updatedAt == request.time && (
@@ -275,10 +503,17 @@ service cloud.firestore {
           && incoming().uid == existing().uid
           && incoming().email == existing().email
           && incoming().role == existing().role
+          && (!('linkedId' in existing()) || incoming().linkedId == existing().linkedId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'department', 'updatedAt'])
         )
       );
       allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /pending_claims/{claimId} {
+      allow get: if isValidId(claimId) && (isAdmin() || (isVerified() && existing().email == request.auth.token.email));
+      allow list: if isAdmin() || (isVerified() && existing().email == request.auth.token.email);
+      allow create, update, delete: if isValidId(claimId) && isAdmin() && (request.method == 'delete' || (isValidPendingClaim(incoming()) && incoming().updatedAt == request.time));
     }
 
     match /admins/{userId} {
@@ -329,6 +564,13 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isAdmin();
     }
 
+    match /academic_terms/{termId} {
+      allow get: if isValidId(termId) && isSignedIn();
+      allow list: if isSignedIn() && existing().status in ['upcoming', 'active', 'archived'];
+      allow create, update: if isValidId(termId) && isAdmin() && isValidAcademicTerm(incoming()) && incoming().updatedAt == request.time;
+      allow delete: if isValidId(termId) && isAdmin();
+    }
+
     match /courses/{courseId} {
       allow get: if isValidId(courseId) && isSignedIn();
       allow list: if isSignedIn() && existing().credits >= 1;
@@ -337,11 +579,11 @@ service cloud.firestore {
         isAdmin() ||
         (
           isLecturer()
-          && existing().lecturerUid == request.auth.uid
+          && matchesLecturerIdentity(existing().lecturerUid)
           && incoming().id == existing().id
           && incoming().lecturerId == existing().lecturerId
           && incoming().lecturerUid == existing().lecturerUid
-          && incoming().diff(existing()).affectedKeys().hasOnly(['syllabusCompletion', 'deadlines', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['syllabusCompletion', 'modules', 'deadlines', 'weights', 'dropLowestLab', 'gradesLocked', 'updatedAt'])
         )
       );
       allow delete: if isValidId(courseId) && isAdmin();
@@ -349,13 +591,13 @@ service cloud.firestore {
 
     match /grades/{gradeId} {
       allow get: if isValidId(gradeId) && isVerified() && (
-        (isStudent() && existing().studentUid == request.auth.uid)
-        || (isLecturer() && existing().lecturerUid == request.auth.uid)
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || (isLecturer() && matchesLecturerIdentity(existing().lecturerUid))
         || isAdmin()
       );
       allow list: if isAdmin() || (isVerified() && (
-        existing().studentUid == request.auth.uid
-        || existing().lecturerUid == request.auth.uid
+        matchesStudentIdentity(existing().studentUid, existing().studentId)
+        || matchesLecturerIdentity(existing().lecturerUid)
       ));
       allow create: if isValidId(gradeId) && isValidGradeRecord(incoming()) && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
@@ -363,22 +605,23 @@ service cloud.firestore {
           isAdmin() ||
           (
             isLecturer()
-            && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid == request.auth.uid
-            && incoming().lecturerUid == request.auth.uid
+            && matchesLecturerIdentity(get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid)
+            && matchesLecturerIdentity(incoming().lecturerUid)
           )
         );
       allow update: if isValidId(gradeId) && isValidGradeRecord(incoming()) && incoming().updatedAt == request.time && (
         isAdmin() ||
         (
           isLecturer()
-          && existing().lecturerUid == request.auth.uid
+          && matchesLecturerIdentity(existing().lecturerUid)
+          && !('locked' in existing() && existing().locked == true)
           && incoming().id == existing().id
           && incoming().enrollmentId == existing().enrollmentId
           && incoming().studentId == existing().studentId
           && incoming().studentUid == existing().studentUid
           && incoming().courseId == existing().courseId
           && incoming().lecturerUid == existing().lecturerUid
-          && incoming().diff(existing()).affectedKeys().hasOnly(['scores', 'average', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['scores', 'average', 'letterGrade', 'locked', 'updatedAt'])
         )
       );
       allow delete: if isValidId(gradeId) && isAdmin();
@@ -386,13 +629,13 @@ service cloud.firestore {
 
     match /attendance/{recordId} {
       allow get: if isValidId(recordId) && isVerified() && (
-        (isStudent() && existing().studentUid == request.auth.uid)
-        || (isLecturer() && existing().lecturerUid == request.auth.uid)
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || (isLecturer() && matchesLecturerIdentity(existing().lecturerUid))
         || isAdmin()
       );
       allow list: if isAdmin() || (isVerified() && (
-        existing().studentUid == request.auth.uid
-        || existing().lecturerUid == request.auth.uid
+        matchesStudentIdentity(existing().studentUid, existing().studentId)
+        || matchesLecturerIdentity(existing().lecturerUid)
       ));
       allow create: if isValidId(recordId) && isValidAttendanceRecord(incoming()) && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
@@ -400,24 +643,21 @@ service cloud.firestore {
           isAdmin() ||
           (
             isLecturer()
-            && get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid == request.auth.uid
-            && incoming().lecturerUid == request.auth.uid
+            && matchesLecturerIdentity(get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid)
+            && matchesLecturerIdentity(incoming().lecturerUid)
           ) ||
           (
             isStudent()
-            && incoming().studentUid == request.auth.uid
+            && matchesStudentIdentity(incoming().studentUid, incoming().studentId)
             && exists(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId))
-            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentUid == request.auth.uid
-            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.courseId == incoming().courseId
-            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentId == incoming().studentId
-            && get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.lecturerUid == incoming().lecturerUid
+            && matchesStudentIdentity(get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentUid, get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentId)
           )
         );
       allow update: if isValidId(recordId) && isValidAttendanceRecord(incoming()) && incoming().updatedAt == request.time && (
         isAdmin() ||
         (
           isLecturer()
-          && existing().lecturerUid == request.auth.uid
+          && matchesLecturerIdentity(existing().lecturerUid)
           && incoming().id == existing().id
           && incoming().enrollmentId == existing().enrollmentId
           && incoming().studentId == existing().studentId
@@ -428,7 +668,7 @@ service cloud.firestore {
         ) ||
         (
           isStudent()
-          && existing().studentUid == request.auth.uid
+          && matchesStudentIdentity(existing().studentUid, existing().studentId)
           && incoming().id == existing().id
           && incoming().enrollmentId == existing().enrollmentId
           && incoming().studentId == existing().studentId
@@ -443,63 +683,157 @@ service cloud.firestore {
       allow delete: if isValidId(recordId) && isAdmin();
     }
 
-    match /enrollments/{enrollmentId} {
-      allow get: if isValidId(enrollmentId) && isVerified() && (
-        (isStudent() && existing().studentUid == request.auth.uid)
-        || (isLecturer() && existing().lecturerUid == request.auth.uid)
+    match /attendance_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isSignedIn();
+      allow list: if isSignedIn() && existing().status in ['open', 'closed'];
+      allow create: if isValidId(sessionId) && isValidAttendanceSession(incoming()) && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && (
+          isAdmin() ||
+          (isLecturer() && matchesLecturerIdentity(get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid) && matchesLecturerIdentity(incoming().lecturerUid))
+        );
+      allow update: if isValidId(sessionId) && isValidAttendanceSession(incoming()) && incoming().updatedAt == request.time && (
+        isAdmin() ||
+        (isLecturer() && matchesLecturerIdentity(existing().lecturerUid) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'tokenNonce', 'expiresAt', 'updatedAt']))
+      );
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
+    match /attendance_receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && isVerified() && (
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || (isLecturer() && matchesLecturerIdentity(existing().lecturerUid))
         || isAdmin()
       );
       allow list: if isAdmin() || (isVerified() && (
-        existing().studentUid == request.auth.uid
-        || existing().lecturerUid == request.auth.uid
+        matchesStudentIdentity(existing().studentUid, existing().studentId)
+        || matchesLecturerIdentity(existing().lecturerUid)
+      ));
+      allow create: if isValidId(receiptId) && isValidAttendanceReceipt(incoming()) && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/attendance_sessions/$(incoming().sessionId))
+        && (
+          isAdmin() ||
+          (
+            isLecturer()
+            && matchesLecturerIdentity(incoming().lecturerUid)
+            && matchesLecturerIdentity(get(/databases/$(database)/documents/attendance_sessions/$(incoming().sessionId)).data.lecturerUid)
+          ) ||
+          (
+            isStudent()
+            && matchesStudentIdentity(incoming().studentUid, incoming().studentId)
+            && incoming().status == 'present'
+            && incoming().method == 'qr'
+            && get(/databases/$(database)/documents/attendance_sessions/$(incoming().sessionId)).data.status == 'open'
+            && get(/databases/$(database)/documents/attendance_sessions/$(incoming().sessionId)).data.courseId == incoming().courseId
+          )
+        );
+      allow update: if isValidId(receiptId) && isValidAttendanceReceipt(incoming()) && incoming().updatedAt == request.time && (
+        isAdmin() ||
+        (isLecturer() && matchesLecturerIdentity(existing().lecturerUid) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'method', 'recordedAt', 'updatedAt']))
+      );
+      allow delete: if isValidId(receiptId) && isAdmin();
+    }
+
+    match /excused_requests/{requestId} {
+      allow get: if isValidId(requestId) && isVerified() && (
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || (isLecturer() && matchesLecturerIdentity(existing().lecturerUid))
+        || isAdmin()
+      );
+      allow list: if isAdmin() || (isVerified() && (
+        matchesStudentIdentity(existing().studentUid, existing().studentId)
+        || matchesLecturerIdentity(existing().lecturerUid)
+      ));
+      allow create: if isValidId(requestId) && isValidExcusedRequest(incoming()) && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId))
+        && (
+          isAdmin() ||
+          (isStudent() && matchesStudentIdentity(incoming().studentUid, incoming().studentId) && incoming().status == 'pending')
+        );
+      allow update: if isValidId(requestId) && isValidExcusedRequest(incoming()) && incoming().updatedAt == request.time && (
+        isAdmin() ||
+        (
+          isLecturer()
+          && matchesLecturerIdentity(existing().lecturerUid)
+          && incoming().status in ['approved', 'denied']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewerNote', 'reviewedAt', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    match /enrollments/{enrollmentId} {
+      allow get: if isValidId(enrollmentId) && isVerified() && (
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || (isLecturer() && matchesLecturerIdentity(existing().lecturerUid))
+        || isAdmin()
+      );
+      allow list: if isAdmin() || (isVerified() && (
+        matchesStudentIdentity(existing().studentUid, existing().studentId)
+        || matchesLecturerIdentity(existing().lecturerUid)
       ));
       allow create: if isValidId(enrollmentId) && isValidEnrollment(incoming()) && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
         && (
           isAdmin() ||
-          (isStudent() && incoming().studentUid == request.auth.uid)
+          (
+            isStudent()
+            && matchesStudentIdentity(incoming().studentUid, incoming().studentId)
+            && incoming().status in ['enrolled', 'waitlisted']
+            && incoming().scores.midterm == 0
+            && incoming().scores.lab == 0
+            && incoming().scores.project == 0
+            && incoming().scores.final == 0
+            && incoming().sessionsAttended == 0
+          )
         );
       allow update: if isValidId(enrollmentId) && isValidEnrollment(incoming()) && incoming().updatedAt == request.time && (
         isAdmin() ||
         (
           isLecturer()
-          && existing().lecturerUid == request.auth.uid
+          && matchesLecturerIdentity(existing().lecturerUid)
+          && !('gradesLocked' in existing() && existing().gradesLocked == true)
           && incoming().id == existing().id
           && incoming().studentId == existing().studentId
           && incoming().studentUid == existing().studentUid
           && incoming().courseId == existing().courseId
           && incoming().lecturerUid == existing().lecturerUid
-          && incoming().diff(existing()).affectedKeys().hasOnly(['scores', 'sessionsAttended', 'totalSessions', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['scores', 'hasScores', 'letterGrade', 'gradesLocked', 'sessionsAttended', 'totalSessions', 'updatedAt'])
         ) ||
         (
           isStudent()
-          && existing().studentUid == request.auth.uid
+          && matchesStudentIdentity(existing().studentUid, existing().studentId)
           && incoming().id == existing().id
           && incoming().studentId == existing().studentId
           && incoming().studentUid == existing().studentUid
           && incoming().courseId == existing().courseId
           && incoming().lecturerUid == existing().lecturerUid
           && incoming().scores == existing().scores
-          && incoming().sessionsAttended == existing().sessionsAttended + 1
-          && (incoming().totalSessions == existing().totalSessions || incoming().totalSessions == existing().totalSessions + 1)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
+          && (
+            (
+              incoming().sessionsAttended == existing().sessionsAttended + 1
+              && (incoming().totalSessions == existing().totalSessions || incoming().totalSessions == existing().totalSessions + 1)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
+            ) ||
+            (
+              incoming().status in ['dropped', 'withdrawn']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          )
         )
       );
-      allow delete: if isValidId(enrollmentId) && (
-        isAdmin() ||
-        (isStudent() && existing().studentUid == request.auth.uid)
-      );
+      allow delete: if isValidId(enrollmentId) && isAdmin();
     }
 
     match /submissions/{submissionId} {
       allow get: if isValidId(submissionId) && isVerified() && (
-        (isStudent() && existing().studentUid == request.auth.uid)
-        || (isLecturer() && existing().lecturerUid == request.auth.uid)
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || (isLecturer() && matchesLecturerIdentity(existing().lecturerUid))
         || isAdmin()
       );
       allow list: if isAdmin() || (isVerified() && (
-        existing().studentUid == request.auth.uid
-        || existing().lecturerUid == request.auth.uid
+        matchesStudentIdentity(existing().studentUid, existing().studentId)
+        || matchesLecturerIdentity(existing().lecturerUid)
       ));
       allow create: if isValidId(submissionId) && isValidSubmission(incoming()) && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId))
@@ -507,7 +841,7 @@ service cloud.firestore {
           isAdmin() ||
           (
             isStudent()
-            && incoming().studentUid == request.auth.uid
+            && matchesStudentIdentity(incoming().studentUid, incoming().studentId)
             && incoming().status in ['Pending', 'Submitted']
             && incoming().lecturerFeedback == ''
           )
@@ -516,24 +850,74 @@ service cloud.firestore {
         isAdmin() ||
         (
           isStudent()
-          && existing().studentUid == request.auth.uid
+          && matchesStudentIdentity(existing().studentUid, existing().studentId)
           && existing().status != 'Reviewed'
           && incoming().status in ['Pending', 'Submitted']
           && incoming().lecturerFeedback == existing().lecturerFeedback
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'submissionText', 'submittedAt', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'submissionText', 'attachmentUrl', 'attachmentName', 'attemptCount', 'isLate', 'submittedAt', 'updatedAt'])
         ) ||
         (
           isLecturer()
-          && existing().lecturerUid == request.auth.uid
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lecturerFeedback', 'reviewedAt', 'updatedAt'])
+          && matchesLecturerIdentity(existing().lecturerUid)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lecturerFeedback', 'rubricScores', 'computedScore', 'reviewedAt', 'updatedAt'])
         )
       );
       allow delete: if isValidId(submissionId) && isAdmin();
     }
 
+    match /financial_invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && isVerified() && (
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || isAdmin()
+      );
+      allow list: if isAdmin() || (isVerified() && matchesStudentIdentity(existing().studentUid, existing().studentId));
+      allow create, delete: if isValidId(invoiceId) && isAdmin() && (request.method == 'delete' || (isValidFinancialInvoice(incoming()) && incoming().updatedAt == request.time));
+      allow update: if isValidId(invoiceId) && isValidFinancialInvoice(incoming()) && incoming().updatedAt == request.time && (
+        isAdmin() ||
+        (
+          isStudent()
+          && matchesStudentIdentity(existing().studentUid, existing().studentId)
+          && existing().status == 'due'
+          && incoming().status == 'paid'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paidAt', 'receiptNumber', 'updatedAt'])
+        )
+      );
+    }
+
+    match /holds/{holdId} {
+      allow get: if isValidId(holdId) && isVerified() && (
+        (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
+        || isAdmin()
+      );
+      allow list: if isAdmin() || (isVerified() && matchesStudentIdentity(existing().studentUid, existing().studentId));
+      allow create, update, delete: if isValidId(holdId) && isAdmin() && (request.method == 'delete' || (isValidHold(incoming()) && incoming().updatedAt == request.time));
+    }
+
+    match /admissions/{applicationId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isValidId(applicationId) && isAdmin() && (request.method == 'delete' || (isValidAdmission(incoming()) && incoming().updatedAt == request.time));
+    }
+
+    match /grade_overrides/{overrideId} {
+      allow get: if isValidId(overrideId) && (isAdmin() || (isVerified() && matchesStudentIdentity(existing().studentUid, existing().studentId)));
+      allow list: if isAdmin() || (isVerified() && matchesStudentIdentity(existing().studentUid, existing().studentId));
+      allow create: if isValidId(overrideId) && isAdmin() && isValidGradeOverride(incoming()) && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isValidAuditLog(incoming()) && incoming().createdAt == request.time && (
+        isAdmin() ||
+        (isLecturer() && incoming().actorUid == request.auth.uid && incoming().action in ['GRADE_LOCK', 'GRADE_SUBMISSION'])
+      );
+      allow update, delete: if false;
+    }
+
     match /announcements/{announcementId} {
       allow get: if isValidId(announcementId) && isSignedIn();
-      allow list: if isSignedIn() && existing().scope in ['all', 'department', 'course'];
+      allow list: if isSignedIn() && existing().scope in ['all', 'department', 'course', 'direct'];
       allow create: if isValidId(announcementId) && isValidAnnouncement(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -543,7 +927,7 @@ service cloud.firestore {
             isLecturer()
             && incoming().authorUid == request.auth.uid
             && incoming().authorRole == 'lecturer'
-            && incoming().scope == 'course'
+            && incoming().scope in ['course', 'direct']
           )
         );
       allow update: if isValidId(announcementId) && isValidAnnouncement(incoming())

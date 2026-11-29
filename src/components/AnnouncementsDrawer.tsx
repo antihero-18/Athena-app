@@ -1,25 +1,43 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Bell, CheckCheck, Plus, Send, X } from 'lucide-react';
 import { useAcademic } from '../context/AcademicContext';
 import { AnnouncementPriority, AnnouncementScope, Department } from '../types/academic';
 import { SWISS_EASE } from '../utils/metrics';
+import {
+  SWISS_TAP_TRANSITION,
+  SWISS_TAP_WHILE_TAP,
+  swissContainerVariants,
+  swissItemVariants,
+  useStableReducedMotion,
+} from './SwissMotion';
 
 interface AnnouncementsDrawerProps {
   open: boolean;
   onClose: () => void;
 }
 
-const DEPARTMENTS: Department[] = [
-  'Computer Science',
-  'Economics',
-  'Engineering',
-  'Design',
-];
+const DEPARTMENTS: Department[] = ['Computer Science', 'Economics', 'Engineering', 'Design'];
+
+const OVERLAY_INITIAL = { opacity: 0 } as const;
+const OVERLAY_ANIMATE = { opacity: 1 } as const;
+const OVERLAY_EXIT = { opacity: 0 } as const;
+const OVERLAY_TRANSITION = { duration: 0.3, ease: SWISS_EASE } as const;
+
+const DRAWER_INITIAL = { x: '100%' } as const;
+const DRAWER_ANIMATE = { x: 0 } as const;
+const DRAWER_EXIT = { x: '100%' } as const;
+const DRAWER_SPRING = { type: 'spring', stiffness: 380, damping: 34 } as const;
+const DRAWER_REDUCED_INITIAL = { opacity: 0 } as const;
+const DRAWER_REDUCED_ANIMATE = { opacity: 1 } as const;
+const DRAWER_REDUCED_EXIT = { opacity: 0 } as const;
+const DRAWER_REDUCED_TRANSITION = { duration: 0.01 } as const;
 
 export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps) {
+  const prefersReducedMotion = useStableReducedMotion();
   const {
     currentUser,
+    users,
     courses,
     enrollments,
     announcements,
@@ -37,18 +55,28 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
   const [targetId, setTargetId] = useState('all');
   const [priority, setPriority] = useState<AnnouncementPriority>('normal');
   const [formError, setFormError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   const myCourseIds = useMemo(() => {
     if (!currentUser) return new Set<string>();
     if (currentUser.role === 'student') {
       return new Set(
-        enrollments.filter((e) => e.studentId === currentUser.id).map((e) => e.courseId)
+        enrollments
+          .filter((e) => e.studentId === currentUser.id && e.status === 'enrolled')
+          .map((e) => e.courseId)
       );
     }
     if (currentUser.role === 'lecturer') {
-      return new Set(
-        courses.filter((c) => c.lecturerId === currentUser.id).map((c) => c.id)
-      );
+      return new Set(courses.filter((c) => c.lecturerId === currentUser.id).map((c) => c.id));
     }
     return new Set(courses.map((c) => c.id));
   }, [currentUser, enrollments, courses]);
@@ -60,7 +88,10 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
       if (a.scope === 'all') return true;
       if (a.scope === 'department') return a.targetId === currentUser.department;
       if (a.scope === 'course') return myCourseIds.has(a.targetId);
-      return true;
+      if (a.scope === 'direct') {
+        return a.targetId === currentUser.id || a.authorId === currentUser.id;
+      }
+      return false;
     });
   }, [announcements, currentUser, myCourseIds]);
 
@@ -74,16 +105,25 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
 
   const lecturerCourses = useMemo(() => {
     if (!currentUser) return [];
-    const owned = courses.filter((c) => c.lecturerId === currentUser.id);
-    return owned.length > 0 ? owned : courses;
+    return courses.filter((c) => c.lecturerId === currentUser.id);
   }, [currentUser, courses]);
+
+  const myStudents = useMemo(() => {
+    if (!currentUser) return [];
+    const stuIds = new Set(
+      enrollments
+        .filter((e) => myCourseIds.has(e.courseId) && e.status === 'enrolled')
+        .map((e) => e.studentId)
+    );
+    return users.filter((u) => u.role === 'student' && (currentUser.role === 'admin' || stuIds.has(u.id)));
+  }, [currentUser, enrollments, myCourseIds, users]);
 
   const canPublish = currentUser?.role === 'admin' || currentUser?.role === 'lecturer';
 
   const handleOpenComposer = () => {
     if (currentUser?.role === 'lecturer') {
       setScope('course');
-      setTargetId(lecturerCourses[0]?.id ?? 'crs-1');
+      setTargetId(lecturerCourses[0]?.id ?? '');
     } else {
       setScope('all');
       setTargetId('all');
@@ -94,6 +134,8 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setIsSubmitting(true);
     const res = await postAnnouncement({
       title,
       body,
@@ -101,6 +143,7 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
       targetId: scope === 'all' ? 'all' : targetId,
       priority,
     });
+    setIsSubmitting(false);
     if (!res.ok) {
       setFormError(res.error ?? 'Could not publish announcement.');
       return;
@@ -116,20 +159,22 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
     <AnimatePresence>
       {open && (
         <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.42, ease: SWISS_EASE }}
+          initial={OVERLAY_INITIAL}
+          animate={OVERLAY_ANIMATE}
+          exit={OVERLAY_EXIT}
+          transition={OVERLAY_TRANSITION}
           className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-sm"
           onClick={onClose}
         >
           <motion.aside
-            initial={{ x: '100%' }}
-            animate={{ x: 0 }}
-            exit={{ x: '100%' }}
-            transition={{ duration: 0.42, ease: SWISS_EASE }}
-            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
             aria-label="Announcements and Alerts Feed"
+            initial={prefersReducedMotion ? DRAWER_REDUCED_INITIAL : DRAWER_INITIAL}
+            animate={prefersReducedMotion ? DRAWER_REDUCED_ANIMATE : DRAWER_ANIMATE}
+            exit={prefersReducedMotion ? DRAWER_REDUCED_EXIT : DRAWER_EXIT}
+            transition={prefersReducedMotion ? DRAWER_REDUCED_TRANSITION : DRAWER_SPRING}
+            onClick={(e) => e.stopPropagation()}
             className="flex h-full w-full max-w-lg flex-col border-l border-[#E5E5E5] bg-white pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] dark:border-[#262626] dark:bg-[#141414]"
           >
             {/* Header */}
@@ -137,28 +182,32 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
               <div className="flex items-center gap-2.5">
                 <Bell className="h-4 w-4 text-[#0A0A0A] dark:text-[#FAFAFA]" />
                 <h2 className="font-display text-base font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
-                  Announcements & Alerts
+                  Announcements &amp; Alerts
                 </h2>
               </div>
               <div className="flex items-center gap-2">
                 {canPublish && !showComposer && (
-                  <button
+                  <motion.button
                     type="button"
+                    whileTap={SWISS_TAP_WHILE_TAP}
+                    transition={SWISS_TAP_TRANSITION}
                     onClick={handleOpenComposer}
                     className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0A0A0A] px-3 text-xs font-medium text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>New Alert</span>
-                  </button>
+                  </motion.button>
                 )}
-                <button
+                <motion.button
                   type="button"
+                  whileTap={SWISS_TAP_WHILE_TAP}
+                  transition={SWISS_TAP_TRANSITION}
                   onClick={onClose}
                   aria-label="Close announcements"
                   className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5E5E5] text-[#737373] hover:border-[#0A0A0A] hover:text-[#0A0A0A] dark:border-[#262626] dark:hover:border-[#FAFAFA] dark:hover:text-[#FAFAFA]"
                 >
                   <X className="h-4 w-4" />
-                </button>
+                </motion.button>
               </div>
             </div>
 
@@ -166,9 +215,11 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
             <div className="flex items-center justify-between border-b border-[#E5E5E5] px-6 py-3 dark:border-[#262626]">
               <div className="inline-flex items-center gap-1 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-1 dark:border-[#262626] dark:bg-[#0A0A0A]">
                 {(['all', 'unread', 'urgent'] as const).map((tab) => (
-                  <button
+                  <motion.button
                     key={tab}
                     type="button"
+                    whileTap={SWISS_TAP_WHILE_TAP}
+                    transition={SWISS_TAP_TRANSITION}
                     onClick={() => setFilter(tab)}
                     className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
                       filter === tab
@@ -177,12 +228,11 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                     }`}
                   >
                     {tab}
-                  </button>
+                  </motion.button>
                 ))}
               </div>
               <span className="font-mono-tabular text-xs text-[#737373]">
-                {visibleAnnouncements.filter((a) => !readAnnouncementIds.has(a.id)).length}{' '}
-                unread
+                {visibleAnnouncements.filter((a) => !readAnnouncementIds.has(a.id)).length} unread
               </span>
             </div>
 
@@ -199,31 +249,47 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                   <button
                     type="button"
                     onClick={() => setShowComposer(false)}
-                    className="text-xs text-[#737373] hover:underline"
+                    className="h-8 px-2 text-xs text-[#737373] hover:underline"
                   >
                     Cancel
                   </button>
                 </div>
 
-                <input
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Announcement title..."
-                  className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-white px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
-                />
+                <div>
+                  <label htmlFor="ann-title" className="sr-only">
+                    Announcement Title
+                  </label>
+                  <input
+                    id="ann-title"
+                    type="text"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="Announcement title..."
+                    className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-white px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
+                  />
+                </div>
 
-                <textarea
-                  rows={3}
-                  value={body}
-                  onChange={(e) => setBody(e.target.value)}
-                  placeholder="Write details for students or faculty..."
-                  className="w-full rounded-lg border border-[#E5E5E5] bg-white p-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
-                />
+                <div>
+                  <label htmlFor="ann-body" className="sr-only">
+                    Announcement Message
+                  </label>
+                  <textarea
+                    id="ann-body"
+                    rows={3}
+                    value={body}
+                    onChange={(e) => setBody(e.target.value)}
+                    placeholder="Write details for students or faculty..."
+                    className="w-full rounded-lg border border-[#E5E5E5] bg-white p-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
+                  />
+                </div>
 
                 <div className="grid grid-cols-2 gap-2">
-                  {currentUser?.role === 'admin' ? (
+                  <div>
+                    <label htmlFor="ann-scope" className="sr-only">
+                      Target Audience
+                    </label>
                     <select
+                      id="ann-scope"
                       value={scope === 'all' ? 'all' : `${scope}:${targetId}`}
                       onChange={(e) => {
                         const v = e.target.value;
@@ -233,58 +299,72 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                         } else if (v.startsWith('department:')) {
                           setScope('department');
                           setTargetId(v.replace('department:', ''));
+                        } else if (v.startsWith('course:')) {
+                          setScope('course');
+                          setTargetId(v.replace('course:', ''));
+                        } else if (v.startsWith('direct:')) {
+                          setScope('direct');
+                          setTargetId(v.replace('direct:', ''));
                         }
                       }}
-                      className="h-9 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
+                      className="h-9 w-full rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
                     >
-                      <option value="all">Campus-Wide</option>
-                      {DEPARTMENTS.map((d) => (
-                        <option key={d} value={`department:${d}`}>
-                          Dept: {d}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <select
-                      value={targetId}
-                      onChange={(e) => {
-                        setScope('course');
-                        setTargetId(e.target.value);
-                      }}
-                      className="h-9 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
-                    >
-                      {lecturerCourses.map((c) => (
-                        <option key={c.id} value={c.id}>
+                      {currentUser?.role === 'admin' && <option value="all">Campus-Wide</option>}
+                      {currentUser?.role === 'admin' &&
+                        DEPARTMENTS.map((d) => (
+                          <option key={d} value={`department:${d}`}>
+                            Dept: {d}
+                          </option>
+                        ))}
+                      {(currentUser?.role === 'lecturer' ? lecturerCourses : courses).map((c) => (
+                        <option key={c.id} value={`course:${c.id}`}>
                           Course: {c.code}
                         </option>
                       ))}
+                      {myStudents.map((stu) => (
+                        <option key={stu.id} value={`direct:${stu.id}`}>
+                          Direct: {stu.name}
+                        </option>
+                      ))}
                     </select>
-                  )}
+                  </div>
 
-                  <select
-                    value={priority}
-                    onChange={(e) => setPriority(e.target.value as AnnouncementPriority)}
-                    className="h-9 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
-                  >
-                    <option value="normal">Standard Notice</option>
-                    <option value="urgent">Urgent Alert</option>
-                  </select>
+                  <div>
+                    <label htmlFor="ann-priority" className="sr-only">
+                      Priority
+                    </label>
+                    <select
+                      id="ann-priority"
+                      value={priority}
+                      onChange={(e) => setPriority(e.target.value as AnnouncementPriority)}
+                      className="h-9 w-full rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
+                    >
+                      <option value="normal">Standard Notice</option>
+                      <option value="urgent">Urgent Alert</option>
+                    </select>
+                  </div>
                 </div>
 
                 {formError && <p className="text-xs text-[#DC2626]">{formError}</p>}
 
                 <button
                   type="submit"
-                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#0A0A0A] text-xs font-medium text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
+                  disabled={isSubmitting}
+                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#0A0A0A] text-xs font-medium text-white disabled:opacity-50 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
                 >
                   <Send className="h-3.5 w-3.5" />
-                  <span>Publish Notice</span>
+                  <span>{isSubmitting ? 'Publishing...' : 'Publish Notice'}</span>
                 </button>
               </form>
             )}
 
             {/* Feed List */}
-            <div className="flex-1 space-y-3 overflow-y-auto p-6">
+            <motion.div
+              variants={prefersReducedMotion ? undefined : swissContainerVariants}
+              initial={prefersReducedMotion ? false : 'hidden'}
+              animate={prefersReducedMotion ? false : 'visible'}
+              className="flex-1 space-y-3 overflow-y-auto p-6"
+            >
               {filteredAnnouncements.length === 0 ? (
                 <div className="py-12 text-center text-sm text-[#737373]">
                   No announcements match the selected filter.
@@ -297,11 +377,14 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                       ? 'Campus-Wide'
                       : item.scope === 'department'
                       ? item.targetId
+                      : item.scope === 'direct'
+                      ? `Direct · ${users.find((u) => u.id === item.targetId)?.name ?? 'Student'}`
                       : courses.find((c) => c.id === item.targetId)?.code ?? 'Course';
 
                   return (
-                    <div
+                    <motion.div
                       key={item.id}
+                      variants={prefersReducedMotion ? undefined : swissItemVariants}
                       className={`rounded-lg border p-4 transition-colors ${
                         isRead
                           ? 'border-[#E5E5E5] bg-[#FAFAFA] opacity-75 dark:border-[#262626] dark:bg-[#0A0A0A]'
@@ -324,15 +407,17 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                         </div>
 
                         {!isRead && (
-                          <button
+                          <motion.button
                             type="button"
-                            onClick={() => markAnnouncementRead(item.id)}
+                            whileTap={SWISS_TAP_WHILE_TAP}
+                            transition={SWISS_TAP_TRANSITION}
+                            onClick={() => void markAnnouncementRead(item.id)}
                             title="Mark as read"
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-[11px] font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
+                            className="inline-flex h-8 min-w-[64px] items-center justify-center gap-1 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-[11px] font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
                           >
                             <CheckCheck className="h-3 w-3" />
                             <span>Read</span>
-                          </button>
+                          </motion.button>
                         )}
                       </div>
 
@@ -345,11 +430,11 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                       <div className="mt-3 font-mono-tabular text-[11px] text-[#737373]">
                         {new Date(item.createdAt).toLocaleDateString()}
                       </div>
-                    </div>
+                    </motion.div>
                   );
                 })
               )}
-            </div>
+            </motion.div>
           </motion.aside>
         </motion.div>
       )}

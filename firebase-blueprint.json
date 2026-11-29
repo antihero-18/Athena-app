@@ -6,14 +6,35 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "linkedId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 160 },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "role": { "type": "string", "enum": ["student", "lecturer", "admin"] },
         "department": { "type": "string", "enum": ["Computer Science", "Economics", "Engineering", "Design"] },
         "academicId": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "creditsCompleted": { "type": "number" },
+        "claimKey": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "name", "role", "updatedAt"]
+    },
+    "PendingClaim": {
+      "title": "PendingClaim",
+      "description": "Pre-provisioned institutional roster identity claim bound to verified email on first Firebase Auth sign-in.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["student", "lecturer", "admin"] },
+        "department": { "type": "string", "enum": ["Computer Science", "Economics", "Engineering", "Design"] },
+        "academicId": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "creditsCompleted": { "type": "number" },
+        "claimedByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "userId", "name", "role", "department", "academicId", "updatedAt"]
     },
     "AdminRecord": {
       "title": "AdminRecord",
@@ -57,29 +78,56 @@
       },
       "required": ["id", "ownerUid", "email", "updatedAt"]
     },
+    "AcademicTerm": {
+      "title": "AcademicTerm",
+      "description": "Institutional term calendar controlling registration, add/drop, withdraw, and grade lock dates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["upcoming", "active", "archived"] },
+        "startDate": { "type": "string", "maxLength": 32 },
+        "endDate": { "type": "string", "maxLength": 32 },
+        "registrationOpen": { "type": "string", "maxLength": 32 },
+        "addDropDeadline": { "type": "string", "maxLength": 32 },
+        "withdrawDeadline": { "type": "string", "maxLength": 32 },
+        "gradeLockDeadline": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "name", "status", "startDate", "endDate", "registrationOpen", "addDropDeadline", "withdrawDeadline", "gradeLockDeadline", "updatedAt"]
+    },
     "Course": {
       "title": "Course",
-      "description": "University course offering with schedule, capacity, and assignment deadlines.",
+      "description": "University course offering with term, section, prerequisites, modules, weights, and deadlines.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "code": { "type": "string", "minLength": 2, "maxLength": 24 },
         "title": { "type": "string", "minLength": 2, "maxLength": 160 },
         "department": { "type": "string", "enum": ["Computer Science", "Economics", "Engineering", "Design"] },
+        "termId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sectionCode": { "type": "string", "minLength": 1, "maxLength": 24 },
         "credits": { "type": "number" },
         "maxSeats": { "type": "number" },
         "lecturerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "syllabusCompletion": { "type": "number" },
+        "prerequisites": { "type": "array" },
+        "weights": { "type": "object" },
+        "dropLowestLab": { "type": "boolean" },
+        "gradesLocked": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "modules": { "type": "array" },
         "schedule": { "type": "array" },
         "deadlines": { "type": "array" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "code", "title", "department", "credits", "maxSeats", "lecturerId", "lecturerUid", "syllabusCompletion", "schedule", "deadlines", "updatedAt"]
+      "required": ["id", "code", "title", "department", "termId", "sectionCode", "credits", "maxSeats", "lecturerId", "lecturerUid", "syllabusCompletion", "schedule", "deadlines", "updatedAt"]
     },
     "Enrollment": {
       "title": "Enrollment",
-      "description": "Student enrollment record linking student, course, assessment scores, and attendance totals.",
+      "description": "Student enrollment record linking student, course, term, status, scores, and attendance totals.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -87,12 +135,19 @@
         "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "termId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sectionCode": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["enrolled", "waitlisted", "dropped", "withdrawn", "completed"] },
+        "waitlistPosition": { "type": "number" },
         "scores": { "type": "object" },
+        "hasScores": { "type": "boolean" },
+        "letterGrade": { "type": "string", "maxLength": 8 },
+        "gradesLocked": { "type": "boolean" },
         "sessionsAttended": { "type": "number" },
         "totalSessions": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "studentId", "studentUid", "courseId", "lecturerUid", "scores", "sessionsAttended", "totalSessions", "updatedAt"]
+      "required": ["id", "studentId", "studentUid", "courseId", "lecturerUid", "termId", "status", "scores", "sessionsAttended", "totalSessions", "updatedAt"]
     },
     "GradeRecord": {
       "title": "GradeRecord",
@@ -107,13 +162,15 @@
         "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "scores": { "type": "object" },
         "average": { "type": "number" },
+        "letterGrade": { "type": "string", "maxLength": 8 },
+        "locked": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "enrollmentId", "studentId", "studentUid", "courseId", "lecturerUid", "scores", "average", "updatedAt"]
     },
     "AttendanceRecord": {
       "title": "AttendanceRecord",
-      "description": "Per-course attendance record tracking sessions attended and total sessions.",
+      "description": "Per-course attendance summary synchronized with enrollments and single-use session receipts.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -128,9 +185,70 @@
       },
       "required": ["id", "enrollmentId", "studentId", "studentUid", "courseId", "lecturerUid", "sessionsAttended", "totalSessions", "updatedAt"]
     },
+    "AttendanceSession": {
+      "title": "AttendanceSession",
+      "description": "Persisted lecture attendance session with time-bound nonce and expiration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "termId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sessionNumber": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "tokenNonce": { "type": "string", "maxLength": 128 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "courseId", "lecturerUid", "termId", "sessionNumber", "date", "status", "tokenNonce", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "AttendanceReceipt": {
+      "title": "AttendanceReceipt",
+      "description": "Single-use deterministic attendance check-in receipt keyed by sessionId and student.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enrollmentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["present", "absent", "late", "excused"] },
+        "method": { "type": "string", "enum": ["qr", "rollcall", "excused_approval"] },
+        "recordedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sessionId", "enrollmentId", "courseId", "studentId", "studentUid", "lecturerUid", "status", "method", "recordedAt", "updatedAt"]
+    },
+    "ExcusedAbsenceRequest": {
+      "title": "ExcusedAbsenceRequest",
+      "description": "Student excused absence request routed to the course lecturer and registrar.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enrollmentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseCode": { "type": "string", "maxLength": 24 },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionDate": { "type": "string", "maxLength": 32 },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 1000 },
+        "attachmentName": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["pending", "approved", "denied"] },
+        "reviewerNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "enrollmentId", "courseId", "courseCode", "studentId", "studentUid", "lecturerUid", "sessionDate", "reason", "status", "createdAt", "updatedAt"]
+    },
     "Submission": {
       "title": "Submission",
-      "description": "Student coursework submission and lecturer feedback record per course deadline.",
+      "description": "Student coursework submission, attempts, late metadata, rubric breakdown, and lecturer feedback.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -142,6 +260,12 @@
         "deadlineId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "status": { "type": "string", "enum": ["Pending", "Submitted", "Reviewed"] },
         "submissionText": { "type": "string", "maxLength": 2000 },
+        "attachmentUrl": { "type": "string", "maxLength": 500 },
+        "attachmentName": { "type": "string", "maxLength": 200 },
+        "attemptCount": { "type": "number" },
+        "isLate": { "type": "boolean" },
+        "rubricScores": { "type": "object" },
+        "computedScore": { "type": "number" },
         "lecturerFeedback": { "type": "string", "maxLength": 2000 },
         "submittedAt": { "type": "string", "maxLength": 64 },
         "reviewedAt": { "type": "string", "maxLength": 64 },
@@ -149,9 +273,109 @@
       },
       "required": ["id", "enrollmentId", "studentId", "studentUid", "courseId", "lecturerUid", "deadlineId", "status", "submissionText", "lecturerFeedback", "updatedAt"]
     },
+    "FinancialInvoice": {
+      "title": "FinancialInvoice",
+      "description": "Student tuition, lab fee, scholarship credit, and payment ledger item.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "termId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["tuition", "lab_fee", "scholarship", "payment"] },
+        "amountCents": { "type": "number" },
+        "status": { "type": "string", "enum": ["due", "paid", "credited", "waived"] },
+        "issuedAt": { "type": "string", "maxLength": 32 },
+        "paidAt": { "type": "string", "maxLength": 32 },
+        "receiptNumber": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "studentId", "studentUid", "termId", "title", "category", "amountCents", "status", "issuedAt", "updatedAt"]
+    },
+    "Hold": {
+      "title": "Hold",
+      "description": "Institutional administrative, financial, academic, or library hold blocking student actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["financial", "academic", "registrar", "library"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "blocksRegistration": { "type": "boolean" },
+        "blocksTranscript": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "placedBy": { "type": "string", "maxLength": 120 },
+        "placedAt": { "type": "string", "maxLength": 64 },
+        "resolvedAt": { "type": "string", "maxLength": 64 },
+        "resolvedBy": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "studentId", "studentUid", "type", "title", "reason", "blocksRegistration", "blocksTranscript", "active", "placedBy", "placedAt", "updatedAt"]
+    },
+    "AdmissionsApplication": {
+      "title": "AdmissionsApplication",
+      "description": "Registrar admissions pipeline application record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "applicantName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "department": { "type": "string", "enum": ["Computer Science", "Economics", "Engineering", "Design"] },
+        "program": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "status": { "type": "string", "enum": ["Applied", "Verified", "Admitted", "Enrolled", "Declined"] },
+        "documentsVerified": { "type": "object" },
+        "appliedAt": { "type": "string", "maxLength": 64 },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "provisionedUserId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "applicantName", "email", "department", "program", "status", "documentsVerified", "appliedAt", "updatedAt"]
+    },
+    "GradeOverride": {
+      "title": "GradeOverride",
+      "description": "Official registrar grade override record with documented reason.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enrollmentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "previousScores": { "type": "object" },
+        "newScores": { "type": "object" },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 1000 },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "enrollmentId", "studentId", "studentUid", "courseId", "previousScores", "newScores", "reason", "actorId", "actorName", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only immutable audit log for privileged governance, grade overrides, holds, and role mutations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetLabel": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "previousValue": { "type": "string", "maxLength": 500 },
+        "newValue": { "type": "string", "maxLength": 500 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "actorUid", "actorName", "action", "targetId", "targetLabel", "previousValue", "newValue", "reason", "createdAt"]
+    },
     "Announcement": {
       "title": "Announcement",
-      "description": "Academic announcement or alert scoped to campus-wide, department, or course.",
+      "description": "Academic announcement or targeted direct alert scoped to campus-wide, department, course, or direct student.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -161,7 +385,7 @@
         "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "authorName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "authorRole": { "type": "string", "enum": ["lecturer", "admin"] },
-        "scope": { "type": "string", "enum": ["all", "department", "course"] },
+        "scope": { "type": "string", "enum": ["all", "department", "course", "direct"] },
         "targetId": { "type": "string", "maxLength": 128 },
         "priority": { "type": "string", "enum": ["normal", "urgent"] },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -198,6 +422,10 @@
       "schema": { "$ref": "#/entities/UserAccount" },
       "description": "Authoritative user identity and role source of truth keyed by Firebase Auth UID."
     },
+    "/pending_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/PendingClaim" },
+      "description": "Pre-provisioned roster and admissions identity claims matched on email verification."
+    },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
       "description": "Verified administrator role grants."
@@ -210,13 +438,17 @@
       "schema": { "$ref": "#/entities/PrivateUserProfile" },
       "description": "Owner/Admin-restricted PII fields (email, phone, credential metadata)."
     },
+    "/academic_terms/{termId}": {
+      "schema": { "$ref": "#/entities/AcademicTerm" },
+      "description": "Academic term lifecycle definitions and registration/grade deadlines."
+    },
     "/courses/{courseId}": {
       "schema": { "$ref": "#/entities/Course" },
-      "description": "Academic course catalog and deadlines."
+      "description": "Academic course catalog, syllabus modules, weights, and deadlines."
     },
     "/enrollments/{enrollmentId}": {
       "schema": { "$ref": "#/entities/Enrollment" },
-      "description": "Student-course enrollments, scores, and attendance counters."
+      "description": "Student-course enrollments, status, scores, and attendance counters."
     },
     "/grades/{gradeId}": {
       "schema": { "$ref": "#/entities/GradeRecord" },
@@ -226,13 +458,45 @@
       "schema": { "$ref": "#/entities/AttendanceRecord" },
       "description": "Role-scoped student attendance records linked to courses and enrollments."
     },
+    "/attendance_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AttendanceSession" },
+      "description": "Persisted attendance sessions with nonce and expiry."
+    },
+    "/attendance_receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/AttendanceReceipt" },
+      "description": "Single-use deterministic attendance receipts per session and student."
+    },
+    "/excused_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/ExcusedAbsenceRequest" },
+      "description": "Student excused absence petitions and lecturer approvals."
+    },
     "/submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/Submission" },
-      "description": "Student assignment submissions and lecturer feedback."
+      "description": "Student assignment submissions, rubric scores, and lecturer feedback."
+    },
+    "/financial_invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/FinancialInvoice" },
+      "description": "Student financial ledger entries."
+    },
+    "/holds/{holdId}": {
+      "schema": { "$ref": "#/entities/Hold" },
+      "description": "Student registration and transcript holds."
+    },
+    "/admissions/{applicationId}": {
+      "schema": { "$ref": "#/entities/AdmissionsApplication" },
+      "description": "Admissions pipeline applications."
+    },
+    "/grade_overrides/{overrideId}": {
+      "schema": { "$ref": "#/entities/GradeOverride" },
+      "description": "Official registrar grade override records."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable institutional audit trail."
     },
     "/announcements/{announcementId}": {
       "schema": { "$ref": "#/entities/Announcement" },
-      "description": "Campus, department, and course announcements."
+      "description": "Campus, department, course, and direct announcements."
     },
     "/announcements/{announcementId}/reads/{userId}": {
       "schema": { "$ref": "#/entities/AnnouncementRead" },

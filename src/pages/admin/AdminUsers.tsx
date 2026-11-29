@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
-import { Plus, Search, X } from 'lucide-react';
+import { motion } from 'framer-motion';
+import { FileSpreadsheet, Plus, Search, Upload, X } from 'lucide-react';
+import { ModalDialog } from '../../components/ModalDialog';
+import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/SwissMotion';
 import { useAcademic } from '../../context/AcademicContext';
 import { Department, Role } from '../../types/academic';
-import { SWISS_EASE } from '../../utils/metrics';
+import { ParsedCsvResult, ParsedUserRow, parseUsersCsv } from '../../utils/imports';
 
 type RoleFilter = 'all' | Role;
 
@@ -14,11 +16,17 @@ const DEPARTMENTS: Department[] = [
   'Design',
 ];
 
+const SAMPLE_USERS_CSV = `name,email,department
+Nadia Lindholm,nadia@student.edu,Computer Science
+Tariq Mansoor,tariq@lecturer.edu,Engineering`;
+
 export function AdminUsers() {
-  const { currentUser, users, addUser, updateUserRole } = useAcademic();
+  const { currentUser, firebaseUser, users, addUser, updateUserRole, bulkImportUsers } =
+    useAcademic();
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isBulkOpen, setIsBulkOpen] = useState(false);
   const [roleFeedback, setRoleFeedback] = useState<{
     type: 'ok' | 'error';
     text: string;
@@ -29,6 +37,11 @@ export function AdminUsers() {
   const [newEmail, setNewEmail] = useState('');
   const [newDept, setNewDept] = useState<Department>('Computer Science');
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Bulk CSV Import state
+  const [csvText, setCsvText] = useState(SAMPLE_USERS_CSV);
+  const [parsedResult, setParsedResult] = useState<ParsedCsvResult<ParsedUserRow> | null>(null);
+  const [importing, setImporting] = useState(false);
 
   const counts = useMemo(
     () => ({
@@ -65,6 +78,10 @@ export function AdminUsers() {
       setFormError(res.error ?? 'Could not create user.');
       return;
     }
+    setRoleFeedback({
+      type: 'ok',
+      text: res.message ?? `Provisioned ${newName}.`,
+    });
     setNewName('');
     setNewEmail('');
     setNewDept('Computer Science');
@@ -82,6 +99,59 @@ export function AdminUsers() {
     });
   };
 
+  const handleCsvFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === 'string' ? reader.result : '';
+      setCsvText(content);
+      setParsedResult(null);
+    };
+    reader.readAsText(file);
+  };
+
+  const handleValidateCsv = async () => {
+    if (firebaseUser) {
+      try {
+        const idToken = await firebaseUser.getIdToken();
+        const resp = await fetch('/api/imports/validate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ kind: 'users', csvText }),
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as ParsedCsvResult<ParsedUserRow>;
+          setParsedResult(json);
+          return;
+        }
+      } catch {
+        // Local validation fallback
+      }
+    }
+    setParsedResult(parseUsersCsv(csvText));
+  };
+
+  const handleConfirmBulkImport = async () => {
+    if (!parsedResult || parsedResult.validRows.length === 0 || importing) return;
+    setImporting(true);
+    const summary = await bulkImportUsers(parsedResult.validRows);
+    setImporting(false);
+    setRoleFeedback({
+      type: summary.ok ? 'ok' : 'error',
+      text: summary.ok
+        ? summary.message ?? `Imported ${summary.importedCount} users.`
+        : summary.error ?? 'Bulk import failed.',
+    });
+    if (summary.ok) {
+      setIsBulkOpen(false);
+      setParsedResult(null);
+    }
+  };
+
   const roleFilterOptions: { id: RoleFilter; label: string }[] = [
     { id: 'all', label: `All (${counts.all})` },
     { id: 'student', label: `Students (${counts.student})` },
@@ -97,21 +167,39 @@ export function AdminUsers() {
             Users & Roles Directory
           </h1>
           <p className="mt-1 text-sm text-[#737373] dark:text-[#A3A3A3]">
-            Provision students, faculty lecturers, and administrative accounts
+            Provision students, faculty lecturers, and run validated CSV batch imports
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setFormError(null);
-            setIsModalOpen(true);
-          }}
-          className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0A0A0A] px-4 text-xs font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A] whitespace-nowrap shrink-0"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Add User</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.98 }}
+            transition={SWISS_TAP_TRANSITION}
+            onClick={() => {
+              setParsedResult(null);
+              setIsBulkOpen(true);
+            }}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-4 text-xs font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] whitespace-nowrap shrink-0"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>Bulk CSV Import</span>
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.98 }}
+            transition={SWISS_TAP_TRANSITION}
+            onClick={() => {
+              setFormError(null);
+              setIsModalOpen(true);
+            }}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#0A0A0A] px-4 text-xs font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A] whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Add User</span>
+          </motion.button>
+        </div>
       </div>
 
       {/* Search & Filter Toolbar */}
@@ -130,24 +218,27 @@ export function AdminUsers() {
 
         <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-1 dark:border-[#262626] dark:bg-[#141414]">
           {roleFilterOptions.map((opt) => (
-            <button
+            <motion.button
               key={opt.id}
               type="button"
+              whileTap={{ scale: 0.98 }}
+              transition={SWISS_TAP_TRANSITION}
               onClick={() => setRoleFilter(opt.id)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[32px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 roleFilter === opt.id
                   ? 'bg-[#0A0A0A] text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]'
                   : 'text-[#737373] hover:text-[#0A0A0A] dark:text-[#A3A3A3] dark:hover:text-[#FAFAFA]'
               }`}
             >
               {opt.label}
-            </button>
+            </motion.button>
           ))}
         </div>
       </div>
 
       {roleFeedback && (
         <div
+          role="status"
           className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs font-medium ${
             roleFeedback.type === 'ok'
               ? 'border-[#16A34A]/30 bg-[#16A34A]/5 text-[#16A34A] dark:border-[#3B6824]/40 dark:bg-[#254117]/20 dark:text-[#3B6824]'
@@ -155,14 +246,16 @@ export function AdminUsers() {
           }`}
         >
           <span>{roleFeedback.text}</span>
-          <button
+          <motion.button
             type="button"
+            whileTap={{ scale: 0.98 }}
+            transition={SWISS_TAP_TRANSITION}
             onClick={() => setRoleFeedback(null)}
             aria-label="Dismiss notification"
-            className="rounded p-0.5 opacity-70 hover:opacity-100"
+            className="flex h-6 w-6 items-center justify-center rounded opacity-70 hover:opacity-100"
           >
             <X className="h-3.5 w-3.5" />
-          </button>
+          </motion.button>
         </div>
       )}
 
@@ -171,23 +264,25 @@ export function AdminUsers() {
           <p className="text-sm font-medium text-[#0A0A0A] dark:text-[#FAFAFA]">
             No matching directory records found.
           </p>
-          <button
+          <motion.button
             type="button"
+            whileTap={{ scale: 0.98 }}
+            transition={SWISS_TAP_TRANSITION}
             onClick={() => {
               setSearch('');
               setRoleFilter('all');
             }}
-            className="mt-3 rounded-lg border border-[#E5E5E5] px-4 py-2 text-xs font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:text-[#FAFAFA]"
+            className="mt-3 min-h-[36px] rounded-lg border border-[#E5E5E5] px-4 py-2 text-xs font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:text-[#FAFAFA]"
           >
             Reset Filters
-          </button>
+          </motion.button>
         </div>
       ) : (
         <>
           {/* Mobile Directory Cards (< 768px) */}
-          <div className="space-y-3 md:hidden">
+          <SwissGrid className="space-y-3 md:hidden">
             {filteredUsers.map((u) => (
-              <div
+              <SwissItem
                 key={u.id}
                 className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-5 dark:border-[#262626] dark:bg-[#141414]"
               >
@@ -213,16 +308,16 @@ export function AdminUsers() {
                         : 'Assign user role in Firestore'
                     }
                     onChange={(e) => void handleRoleChange(u.id, e.target.value as Role)}
-                    className="h-8 shrink-0 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs font-medium capitalize text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
+                    className="h-9 shrink-0 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs font-medium capitalize text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
                   >
                     <option value="student">Student</option>
                     <option value="lecturer">Lecturer</option>
                     <option value="admin">Admin</option>
                   </select>
                 </div>
-              </div>
+              </SwissItem>
             ))}
-          </div>
+          </SwissGrid>
 
           {/* Desktop Users Table (>= 768px) */}
           <div className="hidden overflow-x-auto rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] md:block dark:border-[#262626] dark:bg-[#141414]">
@@ -265,7 +360,7 @@ export function AdminUsers() {
                             : 'Assign user role in Firestore'
                         }
                         onChange={(e) => void handleRoleChange(u.id, e.target.value as Role)}
-                        className="h-8 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs font-medium capitalize text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
+                        className="h-9 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs font-medium capitalize text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
                       >
                         <option value="student">Student</option>
                         <option value="lecturer">Lecturer</option>
@@ -281,120 +376,198 @@ export function AdminUsers() {
       )}
 
       {/* Add User Modal */}
-      <AnimatePresence>
-        {isModalOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.25, ease: SWISS_EASE }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm"
-            onClick={() => setIsModalOpen(false)}
-          >
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -14 }}
-              transition={{ duration: 0.42, ease: SWISS_EASE }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-lg border border-[#E5E5E5] bg-white p-6 dark:border-[#262626] dark:bg-[#141414]"
+      <ModalDialog
+        open={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        title="Provision Institutional User"
+        subtitle="Create a student, lecturer, or administrator claim record"
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={handleCreateUser} className="space-y-4">
+          <div>
+            <label
+              htmlFor="add-user-name"
+              className="mb-1.5 block text-xs font-medium text-[#0A0A0A] dark:text-[#FAFAFA]"
             >
-              <div className="flex items-center justify-between border-b border-[#E5E5E5] pb-4 dark:border-[#262626]">
-                <h2 className="font-display text-lg font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
-                  Provision Institutional User
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  aria-label="Close modal"
-                  className="rounded-lg p-1.5 text-[#737373] hover:bg-black/5 hover:text-[#0A0A0A] dark:hover:bg-white/10 dark:hover:text-[#FAFAFA]"
+              Full Name
+            </label>
+            <input
+              id="add-user-name"
+              type="text"
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="e.g. Nadia Lindholm"
+              className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="add-user-email"
+              className="mb-1.5 block text-xs font-medium text-[#0A0A0A] dark:text-[#FAFAFA]"
+            >
+              Institutional Email (@student, @lecturer, or @admin)
+            </label>
+            <input
+              id="add-user-email"
+              type="email"
+              required
+              value={newEmail}
+              onChange={(e) => setNewEmail(e.target.value)}
+              placeholder="nadia@student.edu"
+              className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="add-user-dept"
+              className="mb-1.5 block text-xs font-medium text-[#0A0A0A] dark:text-[#FAFAFA]"
+            >
+              Department
+            </label>
+            <select
+              id="add-user-dept"
+              value={newDept}
+              onChange={(e) => setNewDept(e.target.value as Department)}
+              className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
+            >
+              {DEPARTMENTS.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {formError && (
+            <p className="rounded-lg border border-[#DC2626]/30 bg-[#DC2626]/5 px-3 py-2 text-xs font-medium text-[#DC2626]">
+              {formError}
+            </p>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.98 }}
+              transition={SWISS_TAP_TRANSITION}
+              onClick={() => setIsModalOpen(false)}
+              className="min-h-[40px] rounded-lg border border-[#E5E5E5] px-4 text-xs font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
+            >
+              Cancel
+            </motion.button>
+            <motion.button
+              type="submit"
+              whileTap={{ scale: 0.98 }}
+              transition={SWISS_TAP_TRANSITION}
+              className="min-h-[40px] rounded-lg bg-[#0A0A0A] px-4 text-xs font-medium text-white hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
+            >
+              Create User
+            </motion.button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Bulk CSV User Import Modal */}
+      <ModalDialog
+        open={isBulkOpen}
+        onClose={() => setIsBulkOpen(false)}
+        title="Bulk CSV User Import"
+        subtitle="Validate columns (name, email, department) with row-level error reporting before provisioning"
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-4 py-3 dark:border-[#262626] dark:bg-[#0A0A0A]">
+            <div className="flex items-center gap-2 text-xs text-[#737373]">
+              <FileSpreadsheet className="h-4 w-4" />
+              <span>Upload CSV file or paste rows below</span>
+            </div>
+            <label className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-white px-3 text-xs font-medium text-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]">
+              <Upload className="h-3.5 w-3.5" />
+              <span>Choose .csv</span>
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={handleCsvFileUpload}
+                className="sr-only"
+              />
+            </label>
+          </div>
+
+          <div>
+            <label
+              htmlFor="bulk-users-csv"
+              className="mb-1.5 block text-xs font-medium text-[#0A0A0A] dark:text-[#FAFAFA]"
+            >
+              CSV Content
+            </label>
+            <textarea
+              id="bulk-users-csv"
+              rows={6}
+              value={csvText}
+              onChange={(e) => {
+                setCsvText(e.target.value);
+                setParsedResult(null);
+              }}
+              className="w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-3 font-mono-tabular text-xs text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]"
+            />
+          </div>
+
+          {parsedResult && (
+            <div className="space-y-3 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-4 dark:border-[#262626] dark:bg-[#0A0A0A]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
+                <span className="text-[#16A34A] dark:text-[#3B6824]">
+                  {parsedResult.validRows.length} valid row
+                  {parsedResult.validRows.length === 1 ? '' : 's'} ready to import
+                </span>
+                <span
+                  className={
+                    parsedResult.errors.length > 0 ? 'text-[#DC2626]' : 'text-[#737373]'
+                  }
                 >
-                  <X className="h-4 w-4" />
-                </button>
+                  {parsedResult.errors.length} validation error
+                  {parsedResult.errors.length === 1 ? '' : 's'}
+                </span>
               </div>
 
-              <form onSubmit={handleCreateUser} className="mt-5 space-y-4">
-                <div>
-                  <label
-                    htmlFor="add-user-name"
-                    className="mb-1.5 block text-xs font-medium text-[#0A0A0A] dark:text-[#FAFAFA]"
-                  >
-                    Full Name
-                  </label>
-                  <input
-                    id="add-user-name"
-                    type="text"
-                    value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
-                    placeholder="e.g. Nadia Lindholm"
-                    className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
-                  />
-                </div>
+              {parsedResult.errors.length > 0 && (
+                <ul className="max-h-36 space-y-1.5 overflow-y-auto border-t border-[#E5E5E5] pt-2 text-xs text-[#DC2626] dark:border-[#262626]">
+                  {parsedResult.errors.map((err, idx) => (
+                    <li key={`${err.rowNumber}-${idx}`} className="font-mono-tabular">
+                      Row {err.rowNumber}: {err.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
-                <div>
-                  <label
-                    htmlFor="add-user-email"
-                    className="mb-1.5 block text-xs font-medium text-[#0A0A0A] dark:text-[#FAFAFA]"
-                  >
-                    Institutional Email (@student, @lecturer, or @admin)
-                  </label>
-                  <input
-                    id="add-user-email"
-                    type="email"
-                    value={newEmail}
-                    onChange={(e) => setNewEmail(e.target.value)}
-                    placeholder="nadia@student.edu"
-                    className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="add-user-dept"
-                    className="mb-1.5 block text-xs font-medium text-[#0A0A0A] dark:text-[#FAFAFA]"
-                  >
-                    Department
-                  </label>
-                  <select
-                    id="add-user-dept"
-                    value={newDept}
-                    onChange={(e) => setNewDept(e.target.value as Department)}
-                    className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-sm text-[#0A0A0A] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
-                  >
-                    {DEPARTMENTS.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {formError && (
-                  <p className="rounded-lg border border-[#DC2626]/30 bg-[#DC2626]/5 px-3 py-2 text-xs font-medium text-[#DC2626]">
-                    {formError}
-                  </p>
-                )}
-
-                <div className="flex items-center justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsModalOpen(false)}
-                    className="h-10 rounded-lg border border-[#E5E5E5] px-4 text-xs font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="h-10 rounded-lg bg-[#0A0A0A] px-4 text-xs font-medium text-white hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
-                  >
-                    Create User
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.98 }}
+              transition={SWISS_TAP_TRANSITION}
+              onClick={() => void handleValidateCsv()}
+              className="min-h-[40px] rounded-lg border border-[#E5E5E5] px-4 text-xs font-medium text-[#0A0A0A] dark:border-[#262626] dark:text-[#FAFAFA]"
+            >
+              Validate CSV
+            </motion.button>
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.98 }}
+              transition={SWISS_TAP_TRANSITION}
+              disabled={!parsedResult || parsedResult.validRows.length === 0 || importing}
+              onClick={() => void handleConfirmBulkImport()}
+              className="min-h-[40px] rounded-lg bg-[#0A0A0A] px-4 text-xs font-medium text-white disabled:opacity-40 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
+            >
+              {importing
+                ? 'Importing...'
+                : `Import ${parsedResult?.validRows.length ?? 0} Valid Users`}
+            </motion.button>
+          </div>
+        </div>
+      </ModalDialog>
     </div>
   );
 }

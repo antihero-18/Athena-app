@@ -1,17 +1,21 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
+  createUserWithEmailAndPassword,
   EmailAuthProvider,
   User as FirebaseUser,
   onAuthStateChanged,
   reauthenticateWithCredential,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   updatePassword as firebaseUpdatePassword,
+  updateProfile as firebaseUpdateProfile,
 } from 'firebase/auth';
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -24,10 +28,16 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  SEED_ADMISSIONS,
   SEED_ANNOUNCEMENTS,
+  SEED_APPLICATIONS,
   SEED_COURSES,
   SEED_ENROLLMENTS,
+  SEED_EXCUSED_REQUESTS,
+  SEED_HOLDS,
+  SEED_INVOICES,
   SEED_SUBMISSIONS,
+  SEED_TERMS,
   SEED_USERS,
 } from '../data/seedData';
 import {
@@ -36,29 +46,64 @@ import {
   googleProvider,
   handleFirestoreError,
   OperationType,
+  reportFirestoreError,
   testFirestoreConnection,
 } from '../firebase';
 import {
+  AcademicTerm,
+  AdmissionsApplication,
+  AdmissionStatus,
   Announcement,
   AnnouncementPriority,
   AnnouncementScope,
   AssessmentScores,
+  AssessmentWeights,
+  AttendanceMethod,
+  AttendanceReceipt,
+  AttendanceSession,
+  AttendanceStatus,
+  AuditLog,
   Course,
   CourseDeadline,
+  CourseModule,
   Department,
   Enrollment,
+  ExcusedAbsenceRequest,
+  FinancialInvoice,
+  GradeOverride,
+  Hold,
+  HoldType,
   Role,
   ScheduleSlot,
   Submission,
   ThresholdConfig,
   User,
 } from '../types/academic';
-import { computeCourseAverage, DEFAULT_THRESHOLDS } from '../utils/metrics';
+import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  emailToClaimKey,
+  formatNameFromEmail,
+  getDefaultRouteForRole,
+  isRouteAllowedForRole,
+  loadLocalState,
+  parseAttendanceQrPayload,
+  parseRoleFromEmail,
+  resolveInitialFirebaseRole,
+  sanitizeId,
+  saveLocalState,
+} from '../utils/academicHelpers';
+import { ParsedCourseRow, ParsedUserRow } from '../utils/imports';
+import {
+  computeCourseAverage,
+  DEFAULT_THRESHOLDS,
+  doScheduleSlotsConflict,
+  scoreToLetterGrade,
+} from '../utils/metrics';
 
-export type RollCallStatus = 'present' | 'absent';
+export type RollCallStatus = AttendanceStatus;
 export type CloudSyncStatus = 'local' | 'syncing' | 'connected';
 
-interface ActionResult {
+export interface ActionResult {
   ok: boolean;
   error?: string;
   message?: string;
@@ -78,11 +123,26 @@ interface AddCourseInput {
   code: string;
   title: string;
   department: Department;
+  termId?: string;
+  sectionCode?: string;
   credits: number;
   maxSeats: number;
   lecturerId: string;
+  prerequisites?: string[];
   schedule: ScheduleSlot[];
   deadlines: CourseDeadline[];
+}
+
+interface EditCourseInput {
+  courseId: string;
+  title: string;
+  department: Department;
+  credits: number;
+  maxSeats: number;
+  lecturerId: string;
+  sectionCode: string;
+  archived?: boolean;
+  schedule: ScheduleSlot[];
 }
 
 interface UpdateProfileInput {
@@ -100,6 +160,31 @@ interface PostAnnouncementInput {
   priority: AnnouncementPriority;
 }
 
+interface RegisterEmailInput {
+  name: string;
+  email: string;
+  password: string;
+  department: Department;
+}
+
+interface SubmitAssignmentInput {
+  attachmentUrl?: string;
+  attachmentName?: string;
+}
+
+interface PlaceHoldInput {
+  studentId: string;
+  type: HoldType;
+  title: string;
+  reason: string;
+  blocksRegistration: boolean;
+  blocksTranscript: boolean;
+}
+
+interface BulkImportSummary extends ActionResult {
+  importedCount: number;
+}
+
 interface AcademicContextValue {
   currentUser: User | null;
   firebaseUser: FirebaseUser | null;
@@ -107,43 +192,84 @@ interface AcademicContextValue {
   isLoadingData: boolean;
   activeRoute: string;
   darkMode: boolean;
+  lastErrorBanner: string | null;
+  clearErrorBanner: () => void;
+  pendingGradebookTarget: { courseId: string; studentId?: string } | null;
+  clearPendingGradebookTarget: () => void;
+  openGradebookFor: (courseId: string, studentId?: string) => void;
+  terms: AcademicTerm[];
   users: User[];
   courses: Course[];
   enrollments: Enrollment[];
   submissions: Submission[];
+  attendanceSessions: AttendanceSession[];
+  attendanceReceipts: AttendanceReceipt[];
+  excusedRequests: ExcusedAbsenceRequest[];
+  invoices: FinancialInvoice[];
+  holds: Hold[];
+  admissions: AdmissionsApplication[];
+  gradeOverrides: GradeOverride[];
+  auditLogs: AuditLog[];
   announcements: Announcement[];
   readAnnouncementIds: Set<string>;
   thresholds: ThresholdConfig;
   activeSessionNumbers: Record<string, number>;
   currentRollCall: Record<string, RollCallStatus>;
-  login: (email: string, password: string) => ActionResult;
+  signInWithEmail: (email: string, password: string) => Promise<ActionResult>;
+  registerWithEmail: (input: RegisterEmailInput) => Promise<ActionResult>;
+  resetPassword: (email: string) => Promise<ActionResult>;
   signInWithGoogle: () => Promise<ActionResult>;
+  enterSandbox: (email: string) => ActionResult;
   switchPersona: (email: string) => void;
   logout: () => Promise<void>;
   navigate: (route: string) => void;
   toggleDarkMode: (event?: React.MouseEvent<HTMLElement>) => void;
+  createTerm: (term: Omit<AcademicTerm, 'id'>) => Promise<ActionResult>;
+  updateTerm: (term: AcademicTerm) => Promise<ActionResult>;
   updateEnrollmentScore: (
     enrollmentId: string,
     field: keyof AssessmentScores,
     value: number
   ) => void;
+  lockCourseGrades: (courseId: string) => Promise<ActionResult>;
+  updateCourseWeights: (
+    courseId: string,
+    weights: AssessmentWeights,
+    dropLowestLab: boolean
+  ) => Promise<ActionResult>;
   markRollCall: (courseId: string, enrollmentId: string, status: RollCallStatus) => void;
+  markAllPresent: (courseId: string) => Promise<ActionResult>;
   checkInWithQr: (rawPayload: string) => Promise<ActionResult>;
-  startNewSession: (courseId: string) => void;
+  startNewSession: (courseId: string) => Promise<{ session: AttendanceSession; encodedQr: string }>;
   updateSyllabusCompletion: (courseId: string, value: number) => void;
-  toggleSubmissionStatus: (enrollmentId: string, deadlineId: string) => void;
+  updateCourseModules: (courseId: string, modules: CourseModule[]) => Promise<ActionResult>;
+  addCourseDeadline: (courseId: string, deadline: Omit<CourseDeadline, 'id'>) => Promise<ActionResult>;
   submitAssignment: (
     enrollmentId: string,
     deadlineId: string,
-    submissionText: string
+    submissionText: string,
+    extra?: SubmitAssignmentInput
   ) => Promise<ActionResult>;
   reviewSubmission: (
     submissionId: string,
-    lecturerFeedback: string
+    lecturerFeedback: string,
+    rubricScores?: Record<string, number>
+  ) => Promise<ActionResult>;
+  submitExcusedRequest: (input: {
+    enrollmentId: string;
+    sessionDate: string;
+    reason: string;
+    attachmentName?: string;
+  }) => Promise<ActionResult>;
+  reviewExcusedRequest: (
+    requestId: string,
+    decision: 'approved' | 'denied',
+    reviewerNote: string
   ) => Promise<ActionResult>;
   enrollInCourse: (courseId: string) => Promise<ActionResult>;
   dropCourse: (enrollmentId: string) => Promise<ActionResult>;
   addCourse: (input: AddCourseInput) => Promise<ActionResult>;
+  editCourse: (input: EditCourseInput) => Promise<ActionResult>;
   postAnnouncement: (input: PostAnnouncementInput) => Promise<ActionResult>;
   markAnnouncementRead: (announcementId: string) => Promise<void>;
   updateProfile: (input: UpdateProfileInput) => Promise<ActionResult>;
@@ -153,75 +279,35 @@ interface AcademicContextValue {
   ) => Promise<ActionResult>;
   addUser: (input: AddUserInput) => Promise<AddUserResult>;
   updateUserRole: (userId: string, role: Role) => Promise<ActionResult>;
+  bulkImportUsers: (rows: ParsedUserRow[]) => Promise<BulkImportSummary>;
+  bulkImportCourses: (rows: ParsedCourseRow[]) => Promise<BulkImportSummary>;
+  payInvoice: (invoiceId: string) => Promise<ActionResult>;
+  placeHold: (input: PlaceHoldInput) => Promise<ActionResult>;
+  resolveHold: (holdId: string, resolutionNote: string) => Promise<ActionResult>;
+  overrideGrade: (
+    enrollmentId: string,
+    newScores: AssessmentScores,
+    reason: string
+  ) => Promise<ActionResult>;
+  advanceApplication: (
+    applicationId: string,
+    nextStatus: AdmissionStatus,
+    notes?: string
+  ) => Promise<ActionResult>;
   updateThresholds: (partial: Partial<ThresholdConfig>) => void;
   resetThresholds: () => void;
 }
 
+export interface AcademicDockContextValue {
+  userRole: Role | null;
+  activeRoute: string;
+  navigate: (route: string) => void;
+}
+
 const AcademicContext = createContext<AcademicContextValue | null>(null);
+const AcademicDockContext = createContext<AcademicDockContextValue | null>(null);
 
-const LOCAL_STORAGE_KEY = 'ethos_academic_state_v2';
-const BOOTSTRAPPED_ADMIN_EMAIL = 'edo.niyakha@gmail.com';
-
-export function parseRoleFromEmail(email: string): Role | null {
-  const lower = email.trim().toLowerCase();
-  if (lower.includes('@student')) return 'student';
-  if (lower.includes('@lecturer')) return 'lecturer';
-  if (lower.includes('@admin')) return 'admin';
-  return null;
-}
-
-function resolveInitialFirebaseRole(email: string, emailVerified: boolean): Role {
-  const lower = email.trim().toLowerCase();
-  if (emailVerified && lower === BOOTSTRAPPED_ADMIN_EMAIL) return 'admin';
-  const parsed = parseRoleFromEmail(lower);
-  if (parsed === 'lecturer') return 'lecturer';
-  return 'student';
-}
-
-function isRouteAllowedForRole(route: string, role: Role): boolean {
-  return route.startsWith(`/${role}/`);
-}
-
-function getDefaultRouteForRole(role: Role): string {
-  if (role === 'student') return '/student/overview';
-  if (role === 'lecturer') return '/lecturer/overview';
-  return '/admin/overview';
-}
-
-function formatNameFromEmail(email: string): string {
-  const local = email.split('@')[0] || 'User';
-  return local
-    .split(/[._-]+/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(' ');
-}
-
-function sanitizeId(raw: string): string {
-  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120);
-  return clean || `id-${Date.now()}`;
-}
-
-interface PersistedLocalState {
-  users: User[];
-  courses: Course[];
-  enrollments: Enrollment[];
-  submissions: Submission[];
-  announcements: Announcement[];
-  readIds: string[];
-  thresholds: ThresholdConfig;
-  darkMode: boolean;
-}
-
-function loadLocalState(): PersistedLocalState | null {
-  try {
-    const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as PersistedLocalState;
-  } catch {
-    return null;
-  }
-}
+export { parseRoleFromEmail };
 
 export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const initialLocal = typeof window !== 'undefined' ? loadLocalState() : null;
@@ -229,12 +315,24 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authRoleFromDb, setAuthRoleFromDb] = useState<Role | null>(null);
+  const [linkedIdFromDb, setLinkedIdFromDb] = useState<string | null>(null);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('local');
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
   const [activeRoute, setActiveRoute] = useState<string>('/');
   const [darkMode, setDarkMode] = useState<boolean>(initialLocal?.darkMode ?? false);
 
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const activeRouteRef = useRef<string>(activeRoute);
+  activeRouteRef.current = activeRoute;
+  const [lastErrorBanner, setLastErrorBanner] = useState<string | null>(null);
+  const [pendingGradebookTarget, setPendingGradebookTarget] = useState<{
+    courseId: string;
+    studentId?: string;
+  } | null>(null);
+
   const [users, setUsers] = useState<User[]>(initialLocal?.users ?? SEED_USERS);
+  const [terms, setTerms] = useState<AcademicTerm[]>(initialLocal?.terms ?? SEED_TERMS);
   const [courses, setCourses] = useState<Course[]>(initialLocal?.courses ?? SEED_COURSES);
   const [enrollments, setEnrollments] = useState<Enrollment[]>(
     initialLocal?.enrollments ?? SEED_ENROLLMENTS
@@ -242,6 +340,26 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const [submissions, setSubmissions] = useState<Submission[]>(
     initialLocal?.submissions ?? SEED_SUBMISSIONS
   );
+  const [attendanceSessions, setAttendanceSessions] = useState<AttendanceSession[]>(
+    initialLocal?.attendanceSessions ?? []
+  );
+  const [attendanceReceipts, setAttendanceReceipts] = useState<AttendanceReceipt[]>(
+    initialLocal?.attendanceReceipts ?? []
+  );
+  const [excusedRequests, setExcusedRequests] = useState<ExcusedAbsenceRequest[]>(
+    initialLocal?.excusedRequests ?? SEED_EXCUSED_REQUESTS
+  );
+  const [invoices, setInvoices] = useState<FinancialInvoice[]>(
+    initialLocal?.invoices ?? SEED_INVOICES
+  );
+  const [holds, setHolds] = useState<Hold[]>(initialLocal?.holds ?? SEED_HOLDS);
+  const [admissions, setAdmissions] = useState<AdmissionsApplication[]>(
+    initialLocal?.admissions ?? SEED_APPLICATIONS ?? SEED_ADMISSIONS
+  );
+  const [gradeOverrides, setGradeOverrides] = useState<GradeOverride[]>(
+    initialLocal?.gradeOverrides ?? []
+  );
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>(initialLocal?.auditLogs ?? []);
   const [announcements, setAnnouncements] = useState<Announcement[]>(
     initialLocal?.announcements ?? SEED_ANNOUNCEMENTS
   );
@@ -260,6 +378,59 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
   const [currentRollCall, setCurrentRollCall] = useState<Record<string, RollCallStatus>>({});
 
+  const clearErrorBanner = useCallback(() => setLastErrorBanner(null), []);
+  const clearPendingGradebookTarget = useCallback(() => setPendingGradebookTarget(null), []);
+
+  const surfaceFirestoreFailure = useCallback(
+    (err: unknown, op: OperationType, path: string, friendlyFallback: string) => {
+      const detail = reportFirestoreError(err, op, path);
+      setLastErrorBanner(`${friendlyFallback} (${detail})`);
+    },
+    []
+  );
+
+  const appendAuditEntry = useCallback(
+    async (
+      action: string,
+      targetId: string,
+      targetLabel: string,
+      previousValue: string,
+      newValue: string,
+      reason: string
+    ) => {
+      if (!currentUser) return;
+      const logId = sanitizeId(`log-${Date.now()}-${Math.floor(Math.random() * 1000)}`);
+      const nowIso = new Date().toISOString();
+      const actorUid = firebaseUser ? sanitizeId(firebaseUser.uid) : currentUser.id;
+      const entry: AuditLog = {
+        id: logId,
+        actorId: currentUser.id,
+        actorUid,
+        actorName: currentUser.name,
+        action: action.slice(0, 64),
+        targetId: sanitizeId(targetId),
+        targetLabel: targetLabel.slice(0, 160),
+        previousValue: previousValue.slice(0, 500),
+        newValue: newValue.slice(0, 500),
+        reason: reason.slice(0, 1000),
+        createdAt: nowIso,
+      };
+      setAuditLogs((prev) => [entry, ...prev]);
+
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'audit_logs', logId), {
+            ...entry,
+            createdAt: serverTimestamp(),
+          });
+        } catch (err) {
+          surfaceFirestoreFailure(err, OperationType.CREATE, `audit_logs/${logId}`, 'Audit log write failed');
+        }
+      }
+    },
+    [currentUser, firebaseUser, surfaceFirestoreFailure]
+  );
+
   // Sync dark mode class on <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -270,33 +441,57 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     }
   }, [darkMode]);
 
-  // Persist local state fallback continuously
+  // Persist local fallback continuously
   useEffect(() => {
-    try {
-      const payload: PersistedLocalState = {
-        users,
-        courses,
-        enrollments,
-        submissions,
-        announcements,
-        readIds: readIdsList,
-        thresholds,
-        darkMode,
-      };
-      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [users, courses, enrollments, submissions, announcements, readIdsList, thresholds, darkMode]);
+    saveLocalState({
+      users,
+      terms,
+      courses,
+      enrollments,
+      submissions,
+      attendanceSessions,
+      attendanceReceipts,
+      excusedRequests,
+      invoices,
+      holds,
+      admissions,
+      gradeOverrides,
+      auditLogs,
+      announcements,
+      readIds: readIdsList,
+      thresholds,
+      darkMode,
+    });
+  }, [
+    users,
+    terms,
+    courses,
+    enrollments,
+    submissions,
+    attendanceSessions,
+    attendanceReceipts,
+    excusedRequests,
+    invoices,
+    holds,
+    admissions,
+    gradeOverrides,
+    auditLogs,
+    announcements,
+    readIdsList,
+    thresholds,
+    darkMode,
+  ]);
 
-  // Test Firestore connectivity on boot
   useEffect(() => {
     void testFirestoreConnection();
   }, []);
 
-  // Ensure authoritative users/{uid} document exists on first sign-in and read role from Firestore
+  // Ensure users/{uid} exists on sign-in, resolving pending_claims when available
   const ensureUserRoleDoc = useCallback(
-    async (fbUser: FirebaseUser): Promise<{ role: Role; userRecord: User }> => {
+    async (
+      fbUser: FirebaseUser,
+      overrideMeta?: { name?: string; department?: Department }
+    ): Promise<{ role: Role; linkedId: string | null; userRecord: User }> => {
       const uid = sanitizeId(fbUser.uid);
       const email = (fbUser.email || `${uid}@student.edu`).trim().toLowerCase();
       const userRef = doc(db, 'users', uid);
@@ -309,9 +504,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             data.role === 'admin' || data.role === 'lecturer' || data.role === 'student'
               ? data.role
               : 'student';
+          const linkedId =
+            typeof data.linkedId === 'string' && data.linkedId ? data.linkedId : null;
+          const canonicalId = linkedId || uid;
           const record: User = {
-            id: uid,
+            id: canonicalId,
             uid,
+            linkedId: linkedId ?? undefined,
             name:
               typeof data.name === 'string' && data.name.trim()
                 ? data.name
@@ -327,33 +526,81 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 : dbRole === 'lecturer'
                 ? 'FAC-201'
                 : 'STU-2501',
-            creditsCompleted: dbRole === 'student' ? 64 : undefined,
+            creditsCompleted:
+              typeof data.creditsCompleted === 'number'
+                ? data.creditsCompleted
+                : dbRole === 'student'
+                ? 64
+                : undefined,
           };
-          return { role: dbRole, userRecord: record };
+          return { role: dbRole, linkedId, userRecord: record };
         }
 
-        const initialRole = resolveInitialFirebaseRole(email, fbUser.emailVerified);
+        // Check pre-provisioned institutional claim for this email
+        const claimKey = emailToClaimKey(email);
+        let claimData: Record<string, unknown> | null = null;
+        try {
+          const claimSnap = await getDoc(doc(db, 'pending_claims', claimKey));
+          if (claimSnap.exists()) {
+            claimData = claimSnap.data();
+          }
+        } catch {
+          claimData = null;
+        }
+
+        const initialRole: Role =
+          claimData &&
+          (claimData.role === 'admin' ||
+            claimData.role === 'lecturer' ||
+            claimData.role === 'student')
+            ? claimData.role
+            : resolveInitialFirebaseRole(email, fbUser.emailVerified);
+        const linkedId =
+          claimData && typeof claimData.userId === 'string' ? claimData.userId : null;
         const displayName = (
-          fbUser.displayName || formatNameFromEmail(email)
+          overrideMeta?.name ||
+          (typeof claimData?.name === 'string' ? claimData.name : '') ||
+          fbUser.displayName ||
+          formatNameFromEmail(email)
         ).slice(0, 120);
+        const department: Department =
+          overrideMeta?.department ||
+          (claimData?.department as Department) ||
+          'Computer Science';
         const academicId =
-          initialRole === 'admin'
+          typeof claimData?.academicId === 'string'
+            ? claimData.academicId
+            : initialRole === 'admin'
             ? 'ADM-001'
             : initialRole === 'lecturer'
             ? `FAC-${Math.floor(200 + Math.random() * 90)}`
             : `STU-${Math.floor(2500 + Math.random() * 400)}`;
+        const creditsCompleted =
+          typeof claimData?.creditsCompleted === 'number'
+            ? claimData.creditsCompleted
+            : initialRole === 'student'
+            ? 0
+            : undefined;
 
-        await setDoc(userRef, {
+        const userDocPayload: Record<string, unknown> = {
           uid,
           email,
           name: displayName,
           role: initialRole,
-          department: 'Computer Science',
+          department,
           academicId,
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (linkedId) {
+          userDocPayload.linkedId = linkedId;
+          userDocPayload.claimKey = claimKey;
+        }
+        if (creditsCompleted !== undefined) {
+          userDocPayload.creditsCompleted = creditsCompleted;
+        }
 
-        // Keep public/private directory mirrors initialized for this user
+        await setDoc(userRef, userDocPayload);
+
         const pubSnap = await getDoc(doc(db, 'users_public', uid));
         if (!pubSnap.exists()) {
           await setDoc(doc(db, 'users_public', uid), {
@@ -361,10 +608,10 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             uid,
             name: displayName,
             role: initialRole,
-            department: 'Computer Science',
+            department,
             academicId,
-            creditsCompleted: initialRole === 'student' ? 64 : 0,
-            bio: `ETHOS Academic ${initialRole}.`,
+            creditsCompleted: creditsCompleted ?? 0,
+            bio: `ATHENA Academic ${initialRole}.`,
             updatedAt: serverTimestamp(),
           });
         }
@@ -380,17 +627,20 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
+        const canonicalId = linkedId || uid;
         return {
           role: initialRole,
+          linkedId,
           userRecord: {
-            id: uid,
+            id: canonicalId,
             uid,
+            linkedId: linkedId ?? undefined,
             name: displayName,
             email,
             role: initialRole,
-            department: 'Computer Science',
+            department,
             academicId,
-            creditsCompleted: initialRole === 'student' ? 64 : undefined,
+            creditsCompleted,
           },
         };
       } catch (error) {
@@ -400,7 +650,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  // Seed Firestore once if authenticated as Admin and collections are empty
+  // Seed Firestore once as Admin if empty, preserving canonical student/lecturer IDs & pending_claims
   const seedFirestoreIfEmpty = useCallback(async (fbUser: FirebaseUser, dbRole: Role) => {
     if (dbRole !== 'admin') return;
 
@@ -411,10 +661,29 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const ownerUid = sanitizeId(fbUser.uid);
       const batch1 = writeBatch(db);
 
+      for (const t of SEED_TERMS) {
+        batch1.set(doc(db, 'academic_terms', t.id), {
+          ...t,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       for (const u of SEED_USERS) {
+        const cKey = emailToClaimKey(u.email);
+        batch1.set(doc(db, 'pending_claims', cKey), {
+          id: cKey,
+          email: u.email.toLowerCase(),
+          userId: u.id,
+          name: u.name,
+          role: u.role,
+          department: u.department,
+          academicId: u.academicId,
+          creditsCompleted: u.creditsCompleted ?? 0,
+          updatedAt: serverTimestamp(),
+        });
         batch1.set(doc(db, 'users_public', u.id), {
           id: u.id,
-          uid: ownerUid,
+          uid: u.id,
           name: u.name,
           role: u.role,
           department: u.department,
@@ -438,11 +707,19 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           code: c.code,
           title: c.title,
           department: c.department,
+          termId: c.termId,
+          sectionCode: c.sectionCode,
           credits: c.credits,
           maxSeats: c.maxSeats,
           lecturerId: c.lecturerId,
-          lecturerUid: ownerUid,
+          lecturerUid: c.lecturerId,
           syllabusCompletion: c.syllabusCompletion,
+          prerequisites: c.prerequisites ?? [],
+          weights: c.weights ?? { midterm: 25, lab: 20, project: 25, final: 30 },
+          dropLowestLab: Boolean(c.dropLowestLab),
+          gradesLocked: Boolean(c.gradesLocked),
+          archived: Boolean(c.archived),
+          modules: c.modules ?? [],
           schedule: c.schedule,
           deadlines: c.deadlines,
           updatedAt: serverTimestamp(),
@@ -453,13 +730,22 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
       const batch2 = writeBatch(db);
       for (const e of SEED_ENROLLMENTS) {
+        const courseRef = SEED_COURSES.find((c) => c.id === e.courseId);
+        const lecUid = courseRef?.lecturerId ?? ownerUid;
         batch2.set(doc(db, 'enrollments', e.id), {
           id: e.id,
           studentId: e.studentId,
-          studentUid: ownerUid,
+          studentUid: e.studentId,
           courseId: e.courseId,
-          lecturerUid: ownerUid,
+          lecturerUid: lecUid,
+          termId: e.termId,
+          sectionCode: e.sectionCode,
+          status: e.status,
+          waitlistPosition: e.waitlistPosition ?? 0,
           scores: e.scores,
+          hasScores: Boolean(e.hasScores),
+          letterGrade: e.letterGrade ?? '',
+          gradesLocked: Boolean(e.gradesLocked),
           sessionsAttended: e.sessionsAttended,
           totalSessions: e.totalSessions,
           updatedAt: serverTimestamp(),
@@ -468,20 +754,22 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           id: `grd-${e.id}`,
           enrollmentId: e.id,
           studentId: e.studentId,
-          studentUid: ownerUid,
+          studentUid: e.studentId,
           courseId: e.courseId,
-          lecturerUid: ownerUid,
+          lecturerUid: lecUid,
           scores: e.scores,
-          average: computeCourseAverage(e.scores),
+          average: computeCourseAverage(e.scores, courseRef?.weights),
+          letterGrade: e.letterGrade ?? scoreToLetterGrade(computeCourseAverage(e.scores)),
+          locked: Boolean(e.gradesLocked),
           updatedAt: serverTimestamp(),
         });
         batch2.set(doc(db, 'attendance', `att-${e.id}`), {
           id: `att-${e.id}`,
           enrollmentId: e.id,
           studentId: e.studentId,
-          studentUid: ownerUid,
+          studentUid: e.studentId,
           courseId: e.courseId,
-          lecturerUid: ownerUid,
+          lecturerUid: lecUid,
           sessionsAttended: e.sessionsAttended,
           totalSessions: e.totalSessions,
           updatedAt: serverTimestamp(),
@@ -489,19 +777,54 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       }
 
       for (const s of SEED_SUBMISSIONS) {
+        const courseRef = SEED_COURSES.find((c) => c.id === s.courseId);
         batch2.set(doc(db, 'submissions', s.id), {
           id: s.id,
           enrollmentId: s.enrollmentId,
           studentId: s.studentId,
-          studentUid: ownerUid,
+          studentUid: s.studentId,
           courseId: s.courseId,
-          lecturerUid: ownerUid,
+          lecturerUid: courseRef?.lecturerId ?? ownerUid,
           deadlineId: s.deadlineId,
           status: s.status,
           submissionText: s.submissionText,
           lecturerFeedback: s.lecturerFeedback,
+          attemptCount: s.attemptCount ?? 1,
+          isLate: Boolean(s.isLate),
+          ...(s.rubricScores ? { rubricScores: s.rubricScores } : {}),
+          ...(typeof s.computedScore === 'number' ? { computedScore: s.computedScore } : {}),
           submittedAt: s.submittedAt ?? '',
           reviewedAt: s.reviewedAt ?? '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      for (const inv of SEED_INVOICES) {
+        batch2.set(doc(db, 'financial_invoices', inv.id), {
+          ...inv,
+          studentUid: inv.studentId,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      for (const h of SEED_HOLDS) {
+        batch2.set(doc(db, 'holds', h.id), {
+          ...h,
+          studentUid: h.studentId,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      for (const app of SEED_APPLICATIONS) {
+        batch2.set(doc(db, 'admissions', app.id), {
+          ...app,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      for (const exc of SEED_EXCUSED_REQUESTS) {
+        batch2.set(doc(db, 'excused_requests', exc.id), {
+          ...exc,
           updatedAt: serverTimestamp(),
         });
       }
@@ -534,7 +857,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Listen to Firebase Auth & resolve authoritative role from users/{uid}
+  // Listen to Firebase Auth & resolve authoritative role + linkedId
   useEffect(() => {
     let unsubOwnRole: (() => void) | null = null;
 
@@ -548,6 +871,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
       if (!fbUser) {
         setAuthRoleFromDb(null);
+        setLinkedIdFromDb(null);
         setCloudSyncStatus('local');
         setIsLoadingData(false);
         return;
@@ -557,8 +881,9 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       setIsLoadingData(true);
 
       try {
-        const { role, userRecord } = await ensureUserRoleDoc(fbUser);
+        const { role, linkedId, userRecord } = await ensureUserRoleDoc(fbUser);
         setAuthRoleFromDb(role);
+        setLinkedIdFromDb(linkedId);
         setCurrentUser((prev) => ({
           ...prev,
           ...userRecord,
@@ -581,14 +906,18 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             data.role === 'admin' || data.role === 'lecturer' || data.role === 'student'
               ? data.role
               : 'student';
+          const liveLinkedId =
+            typeof data.linkedId === 'string' && data.linkedId ? data.linkedId : null;
 
           setAuthRoleFromDb(liveRole);
+          setLinkedIdFromDb(liveLinkedId);
           setCurrentUser((prev) =>
             prev
               ? {
                   ...prev,
-                  id: uid,
+                  id: liveLinkedId || uid,
                   uid,
+                  linkedId: liveLinkedId ?? undefined,
                   name: typeof data.name === 'string' && data.name ? data.name : prev.name,
                   email: typeof data.email === 'string' && data.email ? data.email : prev.email,
                   role: liveRole,
@@ -599,9 +928,10 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                       : prev.academicId,
                 }
               : {
-                  id: uid,
+                  id: liveLinkedId || uid,
                   uid,
-                  name: data.name || 'ETHOS Member',
+                  linkedId: liveLinkedId ?? undefined,
+                  name: data.name || 'ATHENA Member',
                   email: data.email || fbUser.email || `${uid}@student.edu`,
                   role: liveRole,
                   department: (data.department as Department) || 'Computer Science',
@@ -624,13 +954,14 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     };
   }, [ensureUserRoleDoc]);
 
-  // Attach role-scoped real-time Firestore listeners once Firebase Auth + users/{uid}.role are ready
+  // Attach role-scoped Firestore listeners when signed in
   useEffect(() => {
     if (!firebaseUser || !authRoleFromDb) return;
 
     let cancelled = false;
     const unsubs: (() => void)[] = [];
     const uid = sanitizeId(firebaseUser.uid);
+    const idKeys = linkedIdFromDb && linkedIdFromDb !== uid ? [uid, linkedIdFromDb] : [uid];
     const isDbAdmin = authRoleFromDb === 'admin';
     const isDbLecturer = authRoleFromDb === 'lecturer';
 
@@ -650,34 +981,32 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           role: roleOverride?.role ?? pub.role,
           department: roleOverride?.department || pub.department,
           academicId: roleOverride?.academicId || pub.academicId,
-          email: roleOverride?.email || priv?.email || `${pub.id}@ethos.edu`,
+          email: roleOverride?.email || priv?.email || `${pub.id}@athena.edu`,
           phone: priv?.phone || '',
           passwordUpdatedAt: priv?.passwordUpdatedAt,
         };
       });
 
-      // Ensure real Firebase users/{uid} entries appear in Admin Users & Roles even before users_public sync
       Object.entries(roleUsersMap).forEach(([userUid, rec]) => {
         const alreadyIncluded = Object.values(mergedMap).some(
-          (u) => u.id === userUid || u.uid === userUid
+          (u) => u.id === userUid || u.uid === userUid || (rec.linkedId && u.id === rec.linkedId)
         );
         if (!alreadyIncluded && rec.email && rec.role) {
           mergedMap[userUid] = {
-            id: userUid,
+            id: rec.linkedId || userUid,
             uid: userUid,
+            linkedId: rec.linkedId,
             name: rec.name || formatNameFromEmail(rec.email),
             email: rec.email,
             role: rec.role,
             department: rec.department || 'Computer Science',
-            academicId: rec.academicId || 'ETHOS-USR',
+            academicId: rec.academicId || 'ATHENA-USR',
           };
         }
       });
 
       const merged = Object.values(mergedMap);
-      if (merged.length > 0) {
-        setUsers(merged);
-      }
+      if (merged.length > 0) setUsers(merged);
     };
 
     const init = async () => {
@@ -699,6 +1028,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 next[d.id] = {
                   id: d.id,
                   uid: data.uid ?? d.id,
+                  linkedId: data.linkedId,
                   name: data.name,
                   email: data.email,
                   role: data.role,
@@ -725,7 +1055,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 id: d.id,
                 uid: data.uid,
                 name: data.name,
-                email: `${d.id}@ethos.edu`,
+                email: `${d.id}@athena.edu`,
                 role: data.role,
                 department: data.department,
                 academicId: data.academicId,
@@ -748,10 +1078,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         onSnapshot(
           privRef,
           (snap) => {
-            const next: Record<
-              string,
-              { email?: string; phone?: string; passwordUpdatedAt?: string }
-            > = {};
+            const next: Record<string, { email?: string; phone?: string; passwordUpdatedAt?: string }> = {};
             snap.forEach((d) => {
               const data = d.data();
               next[d.id] = {
@@ -769,6 +1096,32 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
       unsubs.push(
         onSnapshot(
+          collection(db, 'academic_terms'),
+          (snap) => {
+            const list: AcademicTerm[] = [];
+            snap.forEach((d) => {
+              const data = d.data();
+              list.push({
+                id: d.id,
+                code: data.code,
+                name: data.name,
+                status: data.status,
+                startDate: data.startDate,
+                endDate: data.endDate,
+                registrationOpen: data.registrationOpen,
+                addDropDeadline: data.addDropDeadline,
+                withdrawDeadline: data.withdrawDeadline,
+                gradeLockDeadline: data.gradeLockDeadline,
+              });
+            });
+            if (list.length > 0) setTerms(list);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'academic_terms')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
           collection(db, 'courses'),
           (snap) => {
             const list: Course[] = [];
@@ -779,11 +1132,19 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 code: data.code,
                 title: data.title,
                 department: data.department,
+                termId: data.termId ?? 'term-2026-fa',
+                sectionCode: data.sectionCode ?? 'SEC-01',
                 credits: data.credits,
                 maxSeats: data.maxSeats ?? 30,
                 lecturerId: data.lecturerId,
                 lecturerUid: data.lecturerUid,
                 syllabusCompletion: data.syllabusCompletion,
+                prerequisites: data.prerequisites ?? [],
+                weights: data.weights,
+                dropLowestLab: Boolean(data.dropLowestLab),
+                gradesLocked: Boolean(data.gradesLocked),
+                archived: Boolean(data.archived),
+                modules: data.modules ?? [],
                 schedule: data.schedule ?? [],
                 deadlines: data.deadlines ?? [],
               });
@@ -797,8 +1158,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const enrRef = isDbAdmin
         ? collection(db, 'enrollments')
         : isDbLecturer
-        ? query(collection(db, 'enrollments'), where('lecturerUid', '==', uid))
-        : query(collection(db, 'enrollments'), where('studentUid', '==', uid));
+        ? query(collection(db, 'enrollments'), where('lecturerUid', 'in', idKeys))
+        : query(collection(db, 'enrollments'), where('studentId', 'in', idKeys));
 
       unsubs.push(
         onSnapshot(
@@ -813,7 +1174,14 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 studentUid: data.studentUid,
                 courseId: data.courseId,
                 lecturerUid: data.lecturerUid,
+                termId: data.termId ?? 'term-2026-fa',
+                sectionCode: data.sectionCode ?? 'SEC-01',
+                status: data.status ?? 'enrolled',
+                waitlistPosition: data.waitlistPosition || undefined,
                 scores: data.scores,
+                hasScores: data.hasScores ?? true,
+                letterGrade: data.letterGrade || undefined,
+                gradesLocked: Boolean(data.gradesLocked),
                 sessionsAttended: data.sessionsAttended,
                 totalSessions: data.totalSessions,
                 submissionStatus: {},
@@ -828,8 +1196,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const subRef = isDbAdmin
         ? collection(db, 'submissions')
         : isDbLecturer
-        ? query(collection(db, 'submissions'), where('lecturerUid', '==', uid))
-        : query(collection(db, 'submissions'), where('studentUid', '==', uid));
+        ? query(collection(db, 'submissions'), where('lecturerUid', 'in', idKeys))
+        : query(collection(db, 'submissions'), where('studentId', 'in', idKeys));
 
       unsubs.push(
         onSnapshot(
@@ -848,6 +1216,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 deadlineId: data.deadlineId,
                 status: data.status,
                 submissionText: data.submissionText ?? '',
+                attachmentUrl: data.attachmentUrl,
+                attachmentName: data.attachmentName,
+                attemptCount: data.attemptCount ?? 1,
+                isLate: Boolean(data.isLate),
+                rubricScores: data.rubricScores,
+                computedScore: data.computedScore,
                 lecturerFeedback: data.lecturerFeedback ?? '',
                 submittedAt: data.submittedAt,
                 reviewedAt: data.reviewedAt,
@@ -858,6 +1232,265 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           (error) => handleFirestoreError(error, OperationType.LIST, 'submissions')
         )
       );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'attendance_sessions'),
+          (snap) => {
+            const list: AttendanceSession[] = [];
+            snap.forEach((d) => {
+              const data = d.data();
+              list.push({
+                id: d.id,
+                courseId: data.courseId,
+                lecturerUid: data.lecturerUid,
+                termId: data.termId,
+                sessionNumber: data.sessionNumber,
+                date: data.date,
+                status: data.status,
+                tokenNonce: data.tokenNonce,
+                expiresAt: data.expiresAt,
+                createdAt: data.createdAt,
+              });
+            });
+            setAttendanceSessions(list);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'attendance_sessions')
+        )
+      );
+
+      const recRef = isDbAdmin
+        ? collection(db, 'attendance_receipts')
+        : isDbLecturer
+        ? query(collection(db, 'attendance_receipts'), where('lecturerUid', 'in', idKeys))
+        : query(collection(db, 'attendance_receipts'), where('studentId', 'in', idKeys));
+
+      unsubs.push(
+        onSnapshot(
+          recRef,
+          (snap) => {
+            const list: AttendanceReceipt[] = [];
+            snap.forEach((d) => {
+              const data = d.data();
+              list.push({
+                id: d.id,
+                sessionId: data.sessionId,
+                enrollmentId: data.enrollmentId,
+                courseId: data.courseId,
+                studentId: data.studentId,
+                studentUid: data.studentUid,
+                lecturerUid: data.lecturerUid,
+                status: data.status,
+                method: data.method,
+                recordedAt: data.recordedAt,
+              });
+            });
+            setAttendanceReceipts(list);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'attendance_receipts')
+        )
+      );
+
+      const excRef = isDbAdmin
+        ? collection(db, 'excused_requests')
+        : isDbLecturer
+        ? query(collection(db, 'excused_requests'), where('lecturerUid', 'in', idKeys))
+        : query(collection(db, 'excused_requests'), where('studentId', 'in', idKeys));
+
+      unsubs.push(
+        onSnapshot(
+          excRef,
+          (snap) => {
+            const list: ExcusedAbsenceRequest[] = [];
+            snap.forEach((d) => {
+              const data = d.data();
+              list.push({
+                id: d.id,
+                enrollmentId: data.enrollmentId,
+                courseId: data.courseId,
+                courseCode: data.courseCode,
+                studentId: data.studentId,
+                studentUid: data.studentUid,
+                lecturerUid: data.lecturerUid,
+                sessionDate: data.sessionDate,
+                reason: data.reason,
+                attachmentName: data.attachmentName,
+                status: data.status,
+                reviewerNote: data.reviewerNote,
+                createdAt: data.createdAt,
+                reviewedAt: data.reviewedAt,
+              });
+            });
+            setExcusedRequests(list);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'excused_requests')
+        )
+      );
+
+      if (isDbAdmin || !isDbLecturer) {
+        const invRef = isDbAdmin
+          ? collection(db, 'financial_invoices')
+          : query(collection(db, 'financial_invoices'), where('studentId', 'in', idKeys));
+        unsubs.push(
+          onSnapshot(
+            invRef,
+            (snap) => {
+              const list: FinancialInvoice[] = [];
+              snap.forEach((d) => {
+                const data = d.data();
+                list.push({
+                  id: d.id,
+                  studentId: data.studentId,
+                  studentUid: data.studentUid,
+                  termId: data.termId,
+                  title: data.title,
+                  category: data.category,
+                  amountCents: data.amountCents,
+                  status: data.status,
+                  issuedAt: data.issuedAt,
+                  paidAt: data.paidAt,
+                  receiptNumber: data.receiptNumber,
+                });
+              });
+              setInvoices(list);
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'financial_invoices')
+          )
+        );
+
+        const holdRef = isDbAdmin
+          ? collection(db, 'holds')
+          : query(collection(db, 'holds'), where('studentId', 'in', idKeys));
+        unsubs.push(
+          onSnapshot(
+            holdRef,
+            (snap) => {
+              const list: Hold[] = [];
+              snap.forEach((d) => {
+                const data = d.data();
+                list.push({
+                  id: d.id,
+                  studentId: data.studentId,
+                  studentUid: data.studentUid,
+                  type: data.type,
+                  title: data.title,
+                  reason: data.reason,
+                  blocksRegistration: Boolean(data.blocksRegistration),
+                  blocksTranscript: Boolean(data.blocksTranscript),
+                  active: Boolean(data.active),
+                  placedBy: data.placedBy,
+                  placedAt: data.placedAt,
+                  resolvedAt: data.resolvedAt,
+                  resolvedBy: data.resolvedBy,
+                });
+              });
+              setHolds(list);
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'holds')
+          )
+        );
+      }
+
+      if (isDbAdmin) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, 'admissions'),
+            (snap) => {
+              const list: AdmissionsApplication[] = [];
+              snap.forEach((d) => {
+                const data = d.data();
+                list.push({
+                  id: d.id,
+                  applicantName: data.applicantName,
+                  email: data.email,
+                  department: data.department,
+                  program: data.program,
+                  status: data.status,
+                  documentsVerified: data.documentsVerified,
+                  appliedAt: data.appliedAt,
+                  reviewedBy: data.reviewedBy,
+                  provisionedUserId: data.provisionedUserId,
+                  notes: data.notes,
+                });
+              });
+              setAdmissions(list);
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'admissions')
+          )
+        );
+
+        unsubs.push(
+          onSnapshot(
+            collection(db, 'audit_logs'),
+            (snap) => {
+              const list: AuditLog[] = [];
+              snap.forEach((d) => {
+                const data = d.data();
+                const createdIso =
+                  typeof data.createdAt?.toDate === 'function'
+                    ? data.createdAt.toDate().toISOString()
+                    : typeof data.createdAt === 'string'
+                    ? data.createdAt
+                    : new Date().toISOString();
+                list.push({
+                  id: d.id,
+                  actorId: data.actorId,
+                  actorUid: data.actorUid,
+                  actorName: data.actorName,
+                  action: data.action,
+                  targetId: data.targetId,
+                  targetLabel: data.targetLabel,
+                  previousValue: data.previousValue,
+                  newValue: data.newValue,
+                  reason: data.reason,
+                  createdAt: createdIso,
+                });
+              });
+              list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+              setAuditLogs(list);
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'audit_logs')
+          )
+        );
+      }
+
+      if (isDbAdmin || !isDbLecturer) {
+        const ovRef = isDbAdmin
+          ? collection(db, 'grade_overrides')
+          : query(collection(db, 'grade_overrides'), where('studentId', 'in', idKeys));
+        unsubs.push(
+          onSnapshot(
+            ovRef,
+            (snap) => {
+              const list: GradeOverride[] = [];
+              snap.forEach((d) => {
+                const data = d.data();
+                const createdIso =
+                  typeof data.createdAt?.toDate === 'function'
+                    ? data.createdAt.toDate().toISOString()
+                    : typeof data.createdAt === 'string'
+                    ? data.createdAt
+                    : new Date().toISOString();
+                list.push({
+                  id: d.id,
+                  enrollmentId: data.enrollmentId,
+                  studentId: data.studentId,
+                  studentUid: data.studentUid,
+                  courseId: data.courseId,
+                  previousScores: data.previousScores,
+                  newScores: data.newScores,
+                  reason: data.reason,
+                  actorId: data.actorId,
+                  actorName: data.actorName,
+                  createdAt: createdIso,
+                });
+              });
+              setGradeOverrides(list);
+            },
+            (error) => handleFirestoreError(error, OperationType.LIST, 'grade_overrides')
+          )
+        );
+      }
 
       unsubs.push(
         onSnapshot(
@@ -888,6 +1521,21 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             });
             list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
             setAnnouncements(list);
+
+            // Hydrate read receipts for signed-in user
+            void Promise.all(
+              list.slice(0, 30).map(async (ann) => {
+                try {
+                  const rSnap = await getDoc(doc(db, 'announcements', ann.id, 'reads', uid));
+                  if (rSnap.exists()) {
+                    const key = `${linkedIdFromDb || uid}::${ann.id}`;
+                    setReadIdsList((prev) => (prev.includes(key) ? prev : [...prev, key]));
+                  }
+                } catch {
+                  // Ignore missing receipt
+                }
+              })
+            );
           },
           (error) => handleFirestoreError(error, OperationType.LIST, 'announcements')
         )
@@ -920,7 +1568,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, [firebaseUser, authRoleFromDb, seedFirestoreIfEmpty]);
+  }, [firebaseUser, authRoleFromDb, linkedIdFromDb, seedFirestoreIfEmpty]);
 
   // Enforce route guard whenever activeRoute or currentUser.role changes
   useEffect(() => {
@@ -938,11 +1586,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     interface ViewTransitionResult {
       ready: Promise<void>;
     }
-    const doc = document as Document & {
+    const docObj = document as Document & {
       startViewTransition?: (callback: () => void) => ViewTransitionResult;
     };
 
-    if (typeof doc.startViewTransition !== 'function' || prefersReducedMotion) {
+    if (typeof docObj.startViewTransition !== 'function' || prefersReducedMotion) {
       setDarkMode((prev) => !prev);
       return;
     }
@@ -963,7 +1611,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       Math.max(y, window.innerHeight - y)
     );
 
-    const transition = doc.startViewTransition(() => {
+    const transition = docObj.startViewTransition(() => {
       flushSync(() => {
         setDarkMode((prev) => {
           const next = !prev;
@@ -990,23 +1638,154 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const navigate = useCallback(
-    (route: string) => {
-      if (!currentUser) return;
-      if (!isRouteAllowedForRole(route, currentUser.role)) {
-        setActiveRoute(getDefaultRouteForRole(currentUser.role));
-        return;
-      }
-      setActiveRoute(route);
+  const navigate = useCallback((route: string) => {
+    const user = currentUserRef.current;
+    if (!user) return;
+    const targetRoute = isRouteAllowedForRole(route, user.role)
+      ? route
+      : getDefaultRouteForRole(user.role);
+
+    if (targetRoute === activeRouteRef.current) return;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    interface RouteViewTransition {
+      finished: Promise<void>;
+    }
+    const docObj = document as Document & {
+      startViewTransition?: (callback: () => void) => RouteViewTransition;
+    };
+
+    if (typeof docObj.startViewTransition !== 'function' || prefersReducedMotion) {
+      setActiveRoute(targetRoute);
+      return;
+    }
+
+    document.documentElement.dataset.viewTransition = 'route';
+    try {
+      const transition = docObj.startViewTransition(() => {
+        flushSync(() => {
+          setActiveRoute(targetRoute);
+        });
+      });
+      void transition.finished.finally(() => {
+        if (document.documentElement.dataset.viewTransition === 'route') {
+          delete document.documentElement.dataset.viewTransition;
+        }
+      });
+    } catch {
+      delete document.documentElement.dataset.viewTransition;
+      setActiveRoute(targetRoute);
+    }
+  }, []);
+
+  const openGradebookFor = useCallback(
+    (courseId: string, studentId?: string) => {
+      setPendingGradebookTarget({ courseId, studentId });
+      navigate('/lecturer/gradebook');
     },
-    [currentUser]
+    [navigate]
   );
+
+  const signInWithEmail = useCallback(
+    async (email: string, password: string): Promise<ActionResult> => {
+      const trimmed = email.trim();
+      if (!trimmed || !password) {
+        return { ok: false, error: 'Institutional email and password are required.' };
+      }
+      try {
+        const cred = await signInWithEmailAndPassword(auth, trimmed, password);
+        const { role, linkedId, userRecord } = await ensureUserRoleDoc(cred.user);
+        setAuthRoleFromDb(role);
+        setLinkedIdFromDb(linkedId);
+        setCurrentUser(userRecord);
+        setActiveRoute(getDefaultRouteForRole(role));
+        return { ok: true };
+      } catch (error) {
+        return {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : 'Invalid institutional email or password.',
+        };
+      }
+    },
+    [ensureUserRoleDoc]
+  );
+
+  const registerWithEmail = useCallback(
+    async (input: RegisterEmailInput): Promise<ActionResult> => {
+      const trimmedEmail = input.email.trim().toLowerCase();
+      const trimmedName = input.name.trim();
+      if (trimmedName.length < 2) {
+        return { ok: false, error: 'Please enter your full name.' };
+      }
+      if (input.password.length < 8) {
+        return { ok: false, error: 'Password must be at least 8 characters.' };
+      }
+      const parsedRole = parseRoleFromEmail(trimmedEmail);
+      if (!parsedRole && trimmedEmail !== BOOTSTRAPPED_ADMIN_EMAIL) {
+        return {
+          ok: false,
+          error: 'Email must include @student or @lecturer (or match an admitted applicant email).',
+        };
+      }
+
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, input.password);
+        await firebaseUpdateProfile(cred.user, { displayName: trimmedName });
+        try {
+          await sendEmailVerification(cred.user);
+        } catch {
+          // Non-fatal in preview environments
+        }
+        const { role, linkedId, userRecord } = await ensureUserRoleDoc(cred.user, {
+          name: trimmedName,
+          department: input.department,
+        });
+        setAuthRoleFromDb(role);
+        setLinkedIdFromDb(linkedId);
+        setCurrentUser(userRecord);
+        setActiveRoute(getDefaultRouteForRole(role));
+        return {
+          ok: true,
+          message: 'Account provisioned. Check your inbox for verification if required.',
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Account registration failed.',
+        };
+      }
+    },
+    [ensureUserRoleDoc]
+  );
+
+  const resetPassword = useCallback(async (email: string): Promise<ActionResult> => {
+    const trimmed = email.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'Enter your institutional email address first.' };
+    }
+    try {
+      await sendPasswordResetEmail(auth, trimmed);
+      return { ok: true, message: `Password reset email sent to ${trimmed}.` };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Unable to send reset email.',
+      };
+    }
+  }, []);
 
   const signInWithGoogle = useCallback(async (): Promise<ActionResult> => {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      const { role, userRecord } = await ensureUserRoleDoc(cred.user);
+      const { role, linkedId, userRecord } = await ensureUserRoleDoc(cred.user);
       setAuthRoleFromDb(role);
+      setLinkedIdFromDb(linkedId);
       setCurrentUser(userRecord);
       setActiveRoute(getDefaultRouteForRole(role));
       return { ok: true };
@@ -1014,90 +1793,40 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       return {
         ok: false,
         error:
-          error instanceof Error
-            ? error.message
-            : 'Google Sign-In was cancelled or failed.',
+          error instanceof Error ? error.message : 'Google Sign-In was cancelled or failed.',
       };
     }
   }, [ensureUserRoleDoc]);
 
+  const enterSandbox = useCallback(
+    (email: string): ActionResult => {
+      if (firebaseUser) {
+        return {
+          ok: false,
+          error: 'Sandbox persona switching is disabled while signed in with Firebase Auth.',
+        };
+      }
+      const existing = users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
+      if (!existing) {
+        return { ok: false, error: 'Sandbox demo account not found.' };
+      }
+      setCurrentUser(existing);
+      setActiveRoute(getDefaultRouteForRole(existing.role));
+      return { ok: true };
+    },
+    [firebaseUser, users]
+  );
+
   const switchPersona = useCallback(
     (email: string) => {
+      if (firebaseUser) return;
       const found = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
       if (found) {
         setCurrentUser(found);
         setActiveRoute(getDefaultRouteForRole(found.role));
       }
     },
-    [users]
-  );
-
-  const login = useCallback(
-    (email: string, password: string): ActionResult => {
-      const trimmed = email.trim();
-      if (!trimmed) {
-        return { ok: false, error: 'Please enter an institutional email address.' };
-      }
-      if (!password.trim()) {
-        return { ok: false, error: 'Please enter your password.' };
-      }
-
-      const role = parseRoleFromEmail(trimmed);
-      if (!role) {
-        return {
-          ok: false,
-          error:
-            'Unrecognized domain handle. Email must contain @student, @lecturer, or @admin (e.g. maya@student.edu).',
-        };
-      }
-
-      const existing = users.find(
-        (u) => u.email.toLowerCase() === trimmed.toLowerCase()
-      );
-
-      if (existing) {
-        setCurrentUser(existing);
-        setActiveRoute(getDefaultRouteForRole(existing.role));
-        return { ok: true };
-      }
-
-      const newId = `${role.slice(0, 3)}-${Date.now()}`;
-      const newUser: User = {
-        id: newId,
-        name: formatNameFromEmail(trimmed),
-        email: trimmed.toLowerCase(),
-        role,
-        department: 'Computer Science',
-        academicId:
-          role === 'student'
-            ? `STU-${Math.floor(2500 + Math.random() * 400)}`
-            : role === 'lecturer'
-            ? `FAC-${Math.floor(200 + Math.random() * 90)}`
-            : `ADM-${Math.floor(10 + Math.random() * 80)}`,
-        creditsCompleted: role === 'student' ? 64 : undefined,
-      };
-
-      setUsers((prev) => [...prev, newUser]);
-
-      if (role === 'student') {
-        const starterCourses = courses.slice(0, 3);
-        const starterEnrollments: Enrollment[] = starterCourses.map((c, idx) => ({
-          id: `enr-${Date.now()}-${idx}`,
-          studentId: newId,
-          courseId: c.id,
-          scores: { midterm: 82, lab: 85, project: 80, final: 84 },
-          sessionsAttended: 14,
-          totalSessions: 16,
-          submissionStatus: {},
-        }));
-        setEnrollments((prev) => [...prev, ...starterEnrollments]);
-      }
-
-      setCurrentUser(newUser);
-      setActiveRoute(getDefaultRouteForRole(role));
-      return { ok: true };
-    },
-    [users, courses]
+    [firebaseUser, users]
   );
 
   const logout = useCallback(async () => {
@@ -1105,36 +1834,104 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       try {
         await signOut(auth);
       } catch {
-        // Ignore signOut cleanup error
+        // Ignore cleanup failure
       }
     }
     setCurrentUser(null);
+    setPendingGradebookTarget(null);
     setActiveRoute('/');
   }, [firebaseUser]);
 
+  const createTerm = useCallback(
+    async (termInput: Omit<AcademicTerm, 'id'>): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        return { ok: false, error: 'Only administrators can create academic terms.' };
+      }
+      const id = sanitizeId(`term-${termInput.code.toLowerCase()}`);
+      const newTerm: AcademicTerm = { id, ...termInput };
+      const prevTerms = terms;
+      setTerms((prev) => [newTerm, ...prev]);
+
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'academic_terms', id), {
+            ...newTerm,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setTerms(prevTerms);
+          surfaceFirestoreFailure(err, OperationType.CREATE, `academic_terms/${id}`, 'Could not save term.');
+          return { ok: false, error: 'Failed to create term in Firestore.' };
+        }
+      }
+      await appendAuditEntry('TERM_CREATED', id, newTerm.name, 'None', newTerm.status, 'Academic calendar creation');
+      return { ok: true, message: `Created term ${newTerm.name}.` };
+    },
+    [currentUser, terms, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
+  );
+
+  const updateTerm = useCallback(
+    async (term: AcademicTerm): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        return { ok: false, error: 'Only administrators can edit academic terms.' };
+      }
+      const prevTerms = terms;
+      setTerms((prev) => prev.map((t) => (t.id === term.id ? term : t)));
+
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'academic_terms', term.id), {
+            ...term,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setTerms(prevTerms);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `academic_terms/${term.id}`, 'Could not update term.');
+          return { ok: false, error: 'Failed to update term in Firestore.' };
+        }
+      }
+      await appendAuditEntry('TERM_UPDATED', term.id, term.name, 'Previous calendar', term.status, 'Updated term deadlines/status');
+      return { ok: true, message: `Updated ${term.name}.` };
+    },
+    [currentUser, terms, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
+  );
+
   const updateEnrollmentScore = useCallback(
     (enrollmentId: string, field: keyof AssessmentScores, value: number) => {
-      const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(value) ? value : 0)));
       const target = enrollments.find((e) => e.id === enrollmentId);
-      const nextScores = target
-        ? { ...target.scores, [field]: clamped }
-        : { midterm: 0, lab: 0, project: 0, final: 0, [field]: clamped };
+      if (!target) return;
+      const course = courses.find((c) => c.id === target.courseId);
+      if (target.gradesLocked || course?.gradesLocked) {
+        setLastErrorBanner('Grades for this section are locked. Use Registrar Grade Override to amend.');
+        return;
+      }
+
+      const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(value) ? value : 0)));
+      const nextScores = { ...target.scores, [field]: clamped };
+      const avg = computeCourseAverage(nextScores, course?.weights);
+      const letter = scoreToLetterGrade(avg);
+      const prevEnrollments = enrollments;
 
       setEnrollments((prev) =>
         prev.map((enr) =>
-          enr.id === enrollmentId ? { ...enr, scores: nextScores } : enr
+          enr.id === enrollmentId
+            ? { ...enr, scores: nextScores, hasScores: true, letterGrade: letter }
+            : enr
         )
       );
 
-      if (firebaseUser && target) {
+      if (firebaseUser) {
         const ownerUid = sanitizeId(firebaseUser.uid);
         const gradeId = sanitizeId(`grd-${enrollmentId}`);
         updateDoc(doc(db, 'enrollments', enrollmentId), {
           scores: nextScores,
+          hasScores: true,
+          letterGrade: letter,
           updatedAt: serverTimestamp(),
-        }).catch((err) =>
-          handleFirestoreError(err, OperationType.UPDATE, `enrollments/${enrollmentId}`)
-        );
+        }).catch((err) => {
+          setEnrollments(prevEnrollments);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `enrollments/${enrollmentId}`, 'Score save failed.');
+        });
         setDoc(doc(db, 'grades', gradeId), {
           id: gradeId,
           enrollmentId,
@@ -1143,14 +1940,127 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           courseId: target.courseId,
           lecturerUid: target.lecturerUid ?? ownerUid,
           scores: nextScores,
-          average: computeCourseAverage(nextScores),
+          average: avg,
+          letterGrade: letter,
+          locked: false,
           updatedAt: serverTimestamp(),
         }).catch((err) =>
-          handleFirestoreError(err, OperationType.WRITE, `grades/${gradeId}`)
+          surfaceFirestoreFailure(err, OperationType.WRITE, `grades/${gradeId}`, 'Grade mirror sync failed.')
         );
       }
     },
-    [enrollments, firebaseUser]
+    [enrollments, courses, firebaseUser, surfaceFirestoreFailure]
+  );
+
+  const lockCourseGrades = useCallback(
+    async (courseId: string): Promise<ActionResult> => {
+      const course = courses.find((c) => c.id === courseId);
+      if (!course) return { ok: false, error: 'Course not found.' };
+      if (!currentUser || (currentUser.role !== 'admin' && course.lecturerId !== currentUser.id)) {
+        return { ok: false, error: 'Only the assigned lecturer or registrar can lock grades.' };
+      }
+
+      const prevCourses = courses;
+      const prevEnrollments = enrollments;
+
+      setCourses((prev) =>
+        prev.map((c) => (c.id === courseId ? { ...c, gradesLocked: true } : c))
+      );
+      setEnrollments((prev) =>
+        prev.map((e) => {
+          if (e.courseId !== courseId || e.status !== 'enrolled') return e;
+          const avg = computeCourseAverage(e.scores, course.weights);
+          return {
+            ...e,
+            gradesLocked: true,
+            hasScores: true,
+            letterGrade: scoreToLetterGrade(avg),
+          };
+        })
+      );
+
+      if (firebaseUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'courses', courseId), {
+            gradesLocked: true,
+            updatedAt: serverTimestamp(),
+          });
+          const targetEnrollments = enrollments.filter(
+            (e) => e.courseId === courseId && e.status === 'enrolled'
+          );
+          for (const e of targetEnrollments) {
+            const avg = computeCourseAverage(e.scores, course.weights);
+            const letter = scoreToLetterGrade(avg);
+            batch.update(doc(db, 'enrollments', e.id), {
+              gradesLocked: true,
+              hasScores: true,
+              letterGrade: letter,
+              updatedAt: serverTimestamp(),
+            });
+            batch.set(
+              doc(db, 'grades', sanitizeId(`grd-${e.id}`)),
+              {
+                locked: true,
+                average: avg,
+                letterGrade: letter,
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+          await batch.commit();
+        } catch (err) {
+          setCourses(prevCourses);
+          setEnrollments(prevEnrollments);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `courses/${courseId}`, 'Failed to lock grades.');
+          return { ok: false, error: 'Failed to lock grades in Firestore.' };
+        }
+      }
+
+      await appendAuditEntry(
+        'GRADE_LOCK',
+        course.id,
+        `${course.code} Final Grades`,
+        'Unlocked',
+        'Locked to Registrar SIS',
+        `Final term grades submitted by ${currentUser.name}`
+      );
+      return { ok: true, message: `Final grades for ${course.code} submitted and locked to SIS.` };
+    },
+    [courses, enrollments, currentUser, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
+  );
+
+  const updateCourseWeights = useCallback(
+    async (
+      courseId: string,
+      weights: AssessmentWeights,
+      dropLowestLab: boolean
+    ): Promise<ActionResult> => {
+      const sum = weights.midterm + weights.lab + weights.project + weights.final;
+      if (sum !== 100) {
+        return { ok: false, error: `Assessment weights must sum to 100% (currently ${sum}%).` };
+      }
+      const prevCourses = courses;
+      setCourses((prev) =>
+        prev.map((c) => (c.id === courseId ? { ...c, weights, dropLowestLab } : c))
+      );
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'courses', courseId), {
+            weights,
+            dropLowestLab,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setCourses(prevCourses);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `courses/${courseId}`, 'Could not save weights.');
+          return { ok: false, error: 'Failed to update assessment weights.' };
+        }
+      }
+      return { ok: true, message: 'Assessment weighting updated.' };
+    },
+    [courses, firebaseUser, surfaceFirestoreFailure]
   );
 
   const markRollCall = useCallback(
@@ -1158,23 +2068,24 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const sessionNum = activeSessionNumbers[courseId] ?? 17;
       const key = `${courseId}::${sessionNum}::${enrollmentId}`;
       const prevStatus = currentRollCall[key];
-
       if (prevStatus === status) return;
-
-      setCurrentRollCall((prev) => ({ ...prev, [key]: status }));
 
       const target = enrollments.find((e) => e.id === enrollmentId);
       if (!target) return;
 
+      const countsAsPresent = (st?: RollCallStatus) =>
+        st === 'present' || st === 'late' || st === 'excused';
       const nextTotal = !prevStatus ? target.totalSessions + 1 : target.totalSessions;
-      const nextAttended = !prevStatus
-        ? status === 'present'
-          ? target.sessionsAttended + 1
-          : target.sessionsAttended
-        : status === 'present'
-        ? Math.min(nextTotal, target.sessionsAttended + 1)
-        : Math.max(0, target.sessionsAttended - 1);
+      let nextAttended = target.sessionsAttended;
+      if (!prevStatus) {
+        nextAttended = countsAsPresent(status) ? target.sessionsAttended + 1 : target.sessionsAttended;
+      } else if (!countsAsPresent(prevStatus) && countsAsPresent(status)) {
+        nextAttended = Math.min(nextTotal, target.sessionsAttended + 1);
+      } else if (countsAsPresent(prevStatus) && !countsAsPresent(status)) {
+        nextAttended = Math.max(0, target.sessionsAttended - 1);
+      }
 
+      setCurrentRollCall((prev) => ({ ...prev, [key]: status }));
       setEnrollments((prev) =>
         prev.map((enr) =>
           enr.id === enrollmentId
@@ -1191,7 +2102,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           totalSessions: nextTotal,
           updatedAt: serverTimestamp(),
         }).catch((err) =>
-          handleFirestoreError(err, OperationType.UPDATE, `enrollments/${enrollmentId}`)
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `enrollments/${enrollmentId}`, 'Roll call sync failed.')
         );
         setDoc(doc(db, 'attendance', attId), {
           id: attId,
@@ -1204,19 +2115,108 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           totalSessions: nextTotal,
           updatedAt: serverTimestamp(),
         }).catch((err) =>
-          handleFirestoreError(err, OperationType.WRITE, `attendance/${attId}`)
+          surfaceFirestoreFailure(err, OperationType.WRITE, `attendance/${attId}`, 'Attendance sync failed.')
         );
       }
     },
-    [activeSessionNumbers, currentRollCall, enrollments, firebaseUser]
+    [activeSessionNumbers, currentRollCall, enrollments, firebaseUser, surfaceFirestoreFailure]
   );
 
-  const startNewSession = useCallback((courseId: string) => {
-    setActiveSessionNumbers((prev) => ({
-      ...prev,
-      [courseId]: (prev[courseId] ?? 17) + 1,
-    }));
-  }, []);
+  const markAllPresent = useCallback(
+    async (courseId: string): Promise<ActionResult> => {
+      const roster = enrollments.filter(
+        (e) => e.courseId === courseId && e.status === 'enrolled'
+      );
+      if (roster.length === 0) {
+        return { ok: false, error: 'No active enrolled students in this section.' };
+      }
+      for (const e of roster) {
+        markRollCall(courseId, e.id, 'present');
+      }
+      return { ok: true, message: `Marked ${roster.length} students present.` };
+    },
+    [enrollments, markRollCall]
+  );
+
+  const startNewSession = useCallback(
+    async (courseId: string): Promise<{ session: AttendanceSession; encodedQr: string }> => {
+      const course = courses.find((c) => c.id === courseId);
+      const nextNum = (activeSessionNumbers[courseId] ?? 17) + 1;
+      setActiveSessionNumbers((prev) => ({ ...prev, [courseId]: nextNum }));
+
+      const sessionId = sanitizeId(`ses-${courseId}-${nextNum}`);
+      const now = Date.now();
+      const expiresAt = new Date(now + 180 * 1000).toISOString();
+      let tokenNonce = `${Math.floor(100000 + Math.random() * 900000)}`;
+      let encodedQr = JSON.stringify({
+        type: 'athena-attendance-v2',
+        sessionId,
+        courseId,
+        courseCode: course?.code ?? courseId,
+        session: nextNum,
+        nonce: tokenNonce,
+        expiresAt: now + 180 * 1000,
+      });
+
+      if (firebaseUser) {
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const resp = await fetch('/api/attendance/qr/sign', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ sessionId, courseId, ttlSeconds: 180 }),
+          });
+          if (resp.ok) {
+            const json = (await resp.json()) as {
+              payload?: { nonce?: string };
+              encodedPayload?: string;
+            };
+            if (json.payload?.nonce && json.encodedPayload) {
+              tokenNonce = json.payload.nonce;
+              encodedQr = json.encodedPayload;
+            }
+          }
+        } catch {
+          // Offline / native fallback keeps deterministic session payload
+        }
+      }
+
+      const sessionObj: AttendanceSession = {
+        id: sessionId,
+        courseId,
+        lecturerUid: course?.lecturerUid ?? course?.lecturerId ?? (currentUser?.id || 'lec-1'),
+        termId: course?.termId ?? 'term-2026-fa',
+        sessionNumber: nextNum,
+        date: new Date().toISOString().slice(0, 10),
+        status: 'open',
+        tokenNonce,
+        expiresAt,
+        createdAt: new Date().toISOString(),
+      };
+
+      setAttendanceSessions((prev) => {
+        const filtered = prev.filter((s) => s.id !== sessionId);
+        return [sessionObj, ...filtered];
+      });
+
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'attendance_sessions', sessionId), {
+            ...sessionObj,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          surfaceFirestoreFailure(err, OperationType.WRITE, `attendance_sessions/${sessionId}`, 'Session sync failed.');
+        }
+      }
+
+      return { session: sessionObj, encodedQr };
+    },
+    [courses, activeSessionNumbers, firebaseUser, currentUser, surfaceFirestoreFailure]
+  );
 
   const checkInWithQr = useCallback(
     async (rawPayload: string): Promise<ActionResult> => {
@@ -1224,93 +2224,80 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'Only student accounts can check into lectures.' };
       }
 
-      const trimmed = rawPayload.trim();
-      if (!trimmed) {
+      const parsed = parseAttendanceQrPayload(rawPayload);
+      if (!parsed) {
         return { ok: false, error: 'Empty or unreadable QR code.' };
       }
 
-      let parsedCourseId = '';
-      let parsedCourseCode = '';
-      let parsedSession: number | null = null;
-
-      if (trimmed.startsWith('athena://') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      // If signed server token is present and Firebase is active, verify HMAC & expiry server-side
+      if (parsed.type === 'athena-attendance-v2' && parsed.signature && firebaseUser) {
         try {
-          const url = new URL(trimmed);
-          parsedCourseId = url.searchParams.get('courseId') ?? '';
-          parsedCourseCode =
-            url.searchParams.get('courseCode') ?? url.searchParams.get('code') ?? '';
-          const sParam = url.searchParams.get('session');
-          if (sParam && Number.isFinite(Number(sParam))) {
-            parsedSession = Math.max(1, Math.round(Number(sParam)));
+          const idToken = await firebaseUser.getIdToken();
+          const resp = await fetch('/api/attendance/qr/verify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ payload: parsed.rawObject }),
+          });
+          if (!resp.ok) {
+            const errJson = (await resp.json().catch(() => ({}))) as { reason?: string };
+            return {
+              ok: false,
+              error: errJson.reason ?? 'QR token verification failed or expired.',
+            };
           }
         } catch {
-          // Fall through to plain token matching
-        }
-      } else if (trimmed.startsWith('{')) {
-        try {
-          const parsed = JSON.parse(trimmed) as {
-            courseId?: string;
-            courseCode?: string;
-            code?: string;
-            session?: number;
-          };
-          parsedCourseId = typeof parsed.courseId === 'string' ? parsed.courseId : '';
-          parsedCourseCode =
-            typeof parsed.courseCode === 'string'
-              ? parsed.courseCode
-              : typeof parsed.code === 'string'
-              ? parsed.code
-              : '';
-          if (typeof parsed.session === 'number' && Number.isFinite(parsed.session)) {
-            parsedSession = Math.max(1, Math.round(parsed.session));
+          if (parsed.expiresAt && Date.now() > parsed.expiresAt) {
+            return { ok: false, error: 'Attendance session QR code has expired.' };
           }
-        } catch {
-          // Fall through to plain token matching
         }
-      } else {
-        const [token, sessionPart] = trimmed.split(/[:#]/);
-        parsedCourseId = token.trim();
-        parsedCourseCode = token.trim();
-        if (sessionPart && Number.isFinite(Number(sessionPart))) {
-          parsedSession = Math.max(1, Math.round(Number(sessionPart)));
-        }
+      } else if (parsed.expiresAt && Date.now() > parsed.expiresAt) {
+        return { ok: false, error: 'Attendance session QR code has expired.' };
       }
 
       const norm = (val: string) => val.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-      const idNorm = norm(parsedCourseId);
-      const codeNorm = norm(parsedCourseCode);
+      const idNorm = norm(parsed.courseId);
+      const codeNorm = norm(parsed.courseCode);
 
       const matchedCourse = courses.find((c) => {
-        if (parsedCourseId && c.id.toLowerCase() === parsedCourseId.trim().toLowerCase()) {
+        if (parsed.courseId && c.id.toLowerCase() === parsed.courseId.trim().toLowerCase()) {
           return true;
         }
-        if (parsedCourseCode && c.code.toLowerCase() === parsedCourseCode.trim().toLowerCase()) {
+        if (parsed.courseCode && c.code.toLowerCase() === parsed.courseCode.trim().toLowerCase()) {
           return true;
         }
         return (idNorm && norm(c.id) === idNorm) || (codeNorm && norm(c.code) === codeNorm);
       });
 
       if (!matchedCourse) {
-        return {
-          ok: false,
-          error: 'QR code does not match any active course in the catalog.',
-        };
+        return { ok: false, error: 'QR code does not match any active course in the catalog.' };
       }
 
       const target = enrollments.find(
-        (e) => e.studentId === currentUser.id && e.courseId === matchedCourse.id
+        (e) =>
+          e.studentId === currentUser.id &&
+          e.courseId === matchedCourse.id &&
+          e.status === 'enrolled'
       );
       if (!target) {
+        return { ok: false, error: `You are not currently enrolled in ${matchedCourse.code}.` };
+      }
+
+      const sessionNum = parsed.sessionNumber ?? activeSessionNumbers[matchedCourse.id] ?? 17;
+      const sessionId = parsed.sessionId ?? sanitizeId(`ses-${matchedCourse.id}-${sessionNum}`);
+      const receiptId = sanitizeId(`rcp-${sessionId}-${currentUser.id}`);
+
+      if (attendanceReceipts.some((r) => r.id === receiptId)) {
         return {
           ok: false,
-          error: `You are not currently enrolled in ${matchedCourse.code}.`,
+          error: `Already checked in for ${matchedCourse.code} · Session #${sessionNum}.`,
         };
       }
 
-      const sessionNum = parsedSession ?? activeSessionNumbers[matchedCourse.id] ?? 17;
       const rollKey = `${matchedCourse.id}::${sessionNum}::${target.id}`;
       const prevStatus = currentRollCall[rollKey];
-
       if (prevStatus === 'present') {
         return {
           ok: false,
@@ -1319,12 +2306,31 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       }
 
       const nextTotal =
-        prevStatus === 'absent'
-          ? target.totalSessions
-          : Math.min(200, target.totalSessions + 1);
+        prevStatus === 'absent' ? target.totalSessions : Math.min(200, target.totalSessions + 1);
       const nextAttended = Math.min(nextTotal, target.sessionsAttended + 1);
+      const nowIso = new Date().toISOString();
+      const studentUid = target.studentUid ?? (firebaseUser ? sanitizeId(firebaseUser.uid) : currentUser.id);
+      const lecturerUid = target.lecturerUid ?? matchedCourse.lecturerUid ?? studentUid;
+
+      const newReceipt: AttendanceReceipt = {
+        id: receiptId,
+        sessionId,
+        enrollmentId: target.id,
+        courseId: matchedCourse.id,
+        studentId: target.studentId,
+        studentUid,
+        lecturerUid,
+        status: 'present',
+        method: 'qr' as AttendanceMethod,
+        recordedAt: nowIso,
+      };
+
+      const prevRollCall = currentRollCall;
+      const prevEnrollments = enrollments;
+      const prevReceipts = attendanceReceipts;
 
       setCurrentRollCall((prev) => ({ ...prev, [rollKey]: 'present' }));
+      setAttendanceReceipts((prev) => [newReceipt, ...prev]);
       setEnrollments((prev) =>
         prev.map((enr) =>
           enr.id === target.id
@@ -1334,11 +2340,24 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       );
 
       if (firebaseUser) {
-        const studentUid = target.studentUid ?? sanitizeId(firebaseUser.uid);
-        const lecturerUid = target.lecturerUid ?? matchedCourse.lecturerUid ?? studentUid;
         const attId = sanitizeId(`att-${target.id}`);
-
         try {
+          // Ensure an open session exists when using static course QR tokens in preview
+          const sesSnap = await getDoc(doc(db, 'attendance_sessions', sessionId));
+          if (sesSnap.exists()) {
+            const sesData = sesSnap.data();
+            if (sesData.status === 'closed') {
+              setCurrentRollCall(prevRollCall);
+              setAttendanceReceipts(prevReceipts);
+              setEnrollments(prevEnrollments);
+              return { ok: false, error: 'This attendance session has been closed by the lecturer.' };
+            }
+            await setDoc(doc(db, 'attendance_receipts', receiptId), {
+              ...newReceipt,
+              updatedAt: serverTimestamp(),
+            });
+          }
+
           await updateDoc(doc(db, 'enrollments', target.id), {
             sessionsAttended: nextAttended,
             totalSessions: nextTotal,
@@ -1367,7 +2386,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `enrollments/${target.id}`);
+          setCurrentRollCall(prevRollCall);
+          setAttendanceReceipts(prevReceipts);
+          setEnrollments(prevEnrollments);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `enrollments/${target.id}`, 'QR check-in failed.');
+          return { ok: false, error: 'Failed to persist QR check-in.' };
         }
       }
 
@@ -1376,7 +2399,16 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         message: `Checked in to ${matchedCourse.code} — ${matchedCourse.title} (Session #${sessionNum}).`,
       };
     },
-    [currentUser, courses, enrollments, activeSessionNumbers, currentRollCall, firebaseUser]
+    [
+      currentUser,
+      firebaseUser,
+      courses,
+      enrollments,
+      activeSessionNumbers,
+      attendanceReceipts,
+      currentRollCall,
+      surfaceFirestoreFailure,
+    ]
   );
 
   const updateSyllabusCompletion = useCallback(
@@ -1391,80 +2423,77 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           syllabusCompletion: clamped,
           updatedAt: serverTimestamp(),
         }).catch((err) =>
-          handleFirestoreError(err, OperationType.UPDATE, `courses/${courseId}`)
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `courses/${courseId}`, 'Syllabus update failed.')
         );
       }
     },
-    [firebaseUser]
+    [firebaseUser, surfaceFirestoreFailure]
   );
 
-  const toggleSubmissionStatus = useCallback(
-    (enrollmentId: string, deadlineId: string) => {
-      const existingSub = submissions.find(
-        (s) => s.enrollmentId === enrollmentId && s.deadlineId === deadlineId
+  const updateCourseModules = useCallback(
+    async (courseId: string, modules: CourseModule[]): Promise<ActionResult> => {
+      const completedCount = modules.filter((m) => m.completed ?? m.published).length;
+      const pct = modules.length > 0 ? Math.round((completedCount / modules.length) * 100) : 0;
+      const prevCourses = courses;
+      setCourses((prev) =>
+        prev.map((c) =>
+          c.id === courseId ? { ...c, modules, syllabusCompletion: pct } : c
+        )
       );
-      const enr = enrollments.find((e) => e.id === enrollmentId);
-      if (!enr) return;
-
-      const nextStatus =
-        existingSub?.status === 'Submitted' || existingSub?.status === 'Reviewed'
-          ? 'Pending'
-          : 'Submitted';
-      const subId = existingSub?.id ?? sanitizeId(`sub-${enrollmentId}-${deadlineId}`);
-      const nowIso = new Date().toISOString();
-
-      setSubmissions((prev) => {
-        if (existingSub) {
-          return prev.map((s) =>
-            s.id === existingSub.id ? { ...s, status: nextStatus, submittedAt: nowIso } : s
-          );
-        }
-        return [
-          ...prev,
-          {
-            id: subId,
-            enrollmentId,
-            studentId: enr.studentId,
-            courseId: enr.courseId,
-            deadlineId,
-            status: nextStatus,
-            submissionText: 'Completed deliverable submitted via portal.',
-            lecturerFeedback: '',
-            submittedAt: nowIso,
-          },
-        ];
-      });
-
       if (firebaseUser) {
-        const ownerUid = sanitizeId(firebaseUser.uid);
-        setDoc(doc(db, 'submissions', subId), {
-          id: subId,
-          enrollmentId,
-          studentId: enr.studentId,
-          studentUid: enr.studentUid ?? ownerUid,
-          courseId: enr.courseId,
-          lecturerUid: enr.lecturerUid ?? ownerUid,
-          deadlineId,
-          status: nextStatus,
-          submissionText:
-            existingSub?.submissionText || 'Completed deliverable submitted via portal.',
-          lecturerFeedback: existingSub?.lecturerFeedback ?? '',
-          submittedAt: nowIso,
-          reviewedAt: existingSub?.reviewedAt ?? '',
-          updatedAt: serverTimestamp(),
-        }).catch((err) =>
-          handleFirestoreError(err, OperationType.WRITE, `submissions/${subId}`)
-        );
+        try {
+          await updateDoc(doc(db, 'courses', courseId), {
+            modules,
+            syllabusCompletion: pct,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setCourses(prevCourses);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `courses/${courseId}`, 'Module save failed.');
+          return { ok: false, error: 'Failed to save course modules.' };
+        }
       }
+      return { ok: true, message: 'Course modules synchronized.' };
     },
-    [submissions, enrollments, firebaseUser]
+    [courses, firebaseUser, surfaceFirestoreFailure]
+  );
+
+  const addCourseDeadline = useCallback(
+    async (courseId: string, deadline: Omit<CourseDeadline, 'id'>): Promise<ActionResult> => {
+      const target = courses.find((c) => c.id === courseId);
+      if (!target) return { ok: false, error: 'Course not found.' };
+      const newDeadline: CourseDeadline = {
+        id: sanitizeId(`dl-${Date.now()}`),
+        ...deadline,
+      };
+      const nextDeadlines = [...target.deadlines, newDeadline];
+      const prevCourses = courses;
+      setCourses((prev) =>
+        prev.map((c) => (c.id === courseId ? { ...c, deadlines: nextDeadlines } : c))
+      );
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'courses', courseId), {
+            deadlines: nextDeadlines,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setCourses(prevCourses);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `courses/${courseId}`, 'Could not save deadline.');
+          return { ok: false, error: 'Failed to save deadline.' };
+        }
+      }
+      return { ok: true, message: `Added deliverable "${deadline.title}".` };
+    },
+    [courses, firebaseUser, surfaceFirestoreFailure]
   );
 
   const submitAssignment = useCallback(
     async (
       enrollmentId: string,
       deadlineId: string,
-      submissionText: string
+      submissionText: string,
+      extra?: SubmitAssignmentInput
     ): Promise<ActionResult> => {
       const trimmed = submissionText.trim();
       if (trimmed.length < 4) {
@@ -1473,12 +2502,28 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
       const enr = enrollments.find((e) => e.id === enrollmentId);
       if (!enr) return { ok: false, error: 'Enrollment record not found.' };
-
+      const course = courses.find((c) => c.id === enr.courseId);
+      const deadline = course?.deadlines.find((d) => d.id === deadlineId);
       const existingSub = submissions.find(
         (s) => s.enrollmentId === enrollmentId && s.deadlineId === deadlineId
       );
+
+      if (existingSub?.status === 'Reviewed') {
+        return { ok: false, error: 'Reviewed submissions are locked for grading.' };
+      }
+      const nextAttempts = (existingSub?.attemptCount ?? 0) + 1;
+      const maxAttempts = deadline?.maxAttempts ?? 3;
+      if (nextAttempts > maxAttempts) {
+        return {
+          ok: false,
+          error: `Maximum submission attempts (${maxAttempts}) reached for this deliverable.`,
+        };
+      }
+
       const subId = existingSub?.id ?? sanitizeId(`sub-${enrollmentId}-${deadlineId}`);
       const nowIso = new Date().toISOString();
+      const todayDate = nowIso.slice(0, 10);
+      const isLate = Boolean(deadline?.dueDate && todayDate > deadline.dueDate);
 
       const nextSub: Submission = {
         id: subId,
@@ -1490,11 +2535,16 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         deadlineId,
         status: 'Submitted',
         submissionText: trimmed.slice(0, 2000),
+        attachmentUrl: extra?.attachmentUrl?.trim().slice(0, 500) || existingSub?.attachmentUrl,
+        attachmentName: extra?.attachmentName?.trim().slice(0, 200) || existingSub?.attachmentName,
+        attemptCount: nextAttempts,
+        isLate,
         lecturerFeedback: existingSub?.lecturerFeedback ?? '',
         submittedAt: nowIso,
         reviewedAt: existingSub?.reviewedAt,
       };
 
+      const prevSubs = submissions;
       setSubmissions((prev) =>
         existingSub ? prev.map((s) => (s.id === subId ? nextSub : s)) : [...prev, nextSub]
       );
@@ -1511,30 +2561,63 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             lecturerUid: enr.lecturerUid ?? ownerUid,
             deadlineId,
             status: 'Submitted',
-            submissionText: trimmed.slice(0, 2000),
-            lecturerFeedback: existingSub?.lecturerFeedback ?? '',
+            submissionText: nextSub.submissionText,
+            ...(nextSub.attachmentUrl ? { attachmentUrl: nextSub.attachmentUrl } : {}),
+            ...(nextSub.attachmentName ? { attachmentName: nextSub.attachmentName } : {}),
+            attemptCount: nextAttempts,
+            isLate,
+            lecturerFeedback: nextSub.lecturerFeedback,
             submittedAt: nowIso,
             reviewedAt: existingSub?.reviewedAt ?? '',
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `submissions/${subId}`);
+          setSubmissions(prevSubs);
+          surfaceFirestoreFailure(err, OperationType.WRITE, `submissions/${subId}`, 'Submission failed.');
+          return { ok: false, error: 'Failed to submit deliverable.' };
         }
       }
 
-      return { ok: true, message: 'Assignment submitted for lecturer review.' };
+      return {
+        ok: true,
+        message: isLate
+          ? `Late deliverable submitted (attempt ${nextAttempts}/${maxAttempts}).`
+          : `Assignment submitted (attempt ${nextAttempts}/${maxAttempts}).`,
+      };
     },
-    [enrollments, submissions, firebaseUser]
+    [enrollments, courses, submissions, firebaseUser, surfaceFirestoreFailure]
   );
 
   const reviewSubmission = useCallback(
-    async (submissionId: string, lecturerFeedback: string): Promise<ActionResult> => {
+    async (
+      submissionId: string,
+      lecturerFeedback: string,
+      rubricScores?: Record<string, number>
+    ): Promise<ActionResult> => {
       const trimmed = lecturerFeedback.trim();
       if (!trimmed) {
         return { ok: false, error: 'Please enter feedback notes before saving.' };
       }
 
+      const sub = submissions.find((s) => s.id === submissionId);
+      if (!sub) return { ok: false, error: 'Submission not found.' };
+
+      const course = courses.find((c) => c.id === sub.courseId);
+      const deadline = course?.deadlines.find((d) => d.id === sub.deadlineId);
+
+      let computedScore: number | undefined;
+      if (rubricScores && Object.keys(rubricScores).length > 0) {
+        const totalEarned = Object.values(rubricScores).reduce((s, v) => s + v, 0);
+        const totalPossible =
+          deadline?.rubricCriteria?.reduce((s, rc) => s + rc.maxPoints, 0) || 100;
+        computedScore = Math.max(
+          0,
+          Math.min(100, Math.round((totalEarned / Math.max(1, totalPossible)) * 100))
+        );
+      }
+
       const nowIso = new Date().toISOString();
+      const prevSubs = submissions;
       setSubmissions((prev) =>
         prev.map((s) =>
           s.id === submissionId
@@ -1542,28 +2625,162 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 ...s,
                 status: 'Reviewed',
                 lecturerFeedback: trimmed.slice(0, 2000),
+                rubricScores: rubricScores ?? s.rubricScores,
+                computedScore: computedScore ?? s.computedScore,
                 reviewedAt: nowIso,
               }
             : s
         )
       );
 
+      // Sync rubric computed score to mapped gradebook category
+      if (typeof computedScore === 'number' && deadline?.category) {
+        updateEnrollmentScore(sub.enrollmentId, deadline.category, computedScore);
+      }
+
       if (firebaseUser) {
         try {
           await updateDoc(doc(db, 'submissions', submissionId), {
             status: 'Reviewed',
             lecturerFeedback: trimmed.slice(0, 2000),
+            ...(rubricScores ? { rubricScores } : {}),
+            ...(typeof computedScore === 'number' ? { computedScore } : {}),
             reviewedAt: nowIso,
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
+          setSubmissions(prevSubs);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `submissions/${submissionId}`, 'Review save failed.');
+          return { ok: false, error: 'Failed to save submission review.' };
         }
       }
 
-      return { ok: true, message: 'Feedback saved and synced to student portal.' };
+      return {
+        ok: true,
+        message:
+          typeof computedScore === 'number'
+            ? `Feedback and ${computedScore}% rubric score synced to Gradebook.`
+            : 'Feedback saved and synced to student portal.',
+      };
     },
-    [firebaseUser]
+    [submissions, courses, firebaseUser, updateEnrollmentScore, surfaceFirestoreFailure]
+  );
+
+  const submitExcusedRequest = useCallback(
+    async (input: {
+      enrollmentId: string;
+      sessionDate: string;
+      reason: string;
+      attachmentName?: string;
+    }): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'student') {
+        return { ok: false, error: 'Only students can submit excused absence requests.' };
+      }
+      if (input.reason.trim().length < 5) {
+        return { ok: false, error: 'Please explain the reason for the excused absence.' };
+      }
+      const enr = enrollments.find((e) => e.id === input.enrollmentId);
+      const course = courses.find((c) => c.id === enr?.courseId);
+      if (!enr || !course) return { ok: false, error: 'Enrollment not found.' };
+
+      const id = sanitizeId(`exc-${Date.now()}`);
+      const nowIso = new Date().toISOString();
+      const newReq: ExcusedAbsenceRequest = {
+        id,
+        enrollmentId: enr.id,
+        courseId: course.id,
+        courseCode: course.code,
+        studentId: currentUser.id,
+        studentUid: firebaseUser ? sanitizeId(firebaseUser.uid) : currentUser.id,
+        lecturerUid: enr.lecturerUid ?? course.lecturerUid ?? course.lecturerId,
+        sessionDate: input.sessionDate,
+        reason: input.reason.trim().slice(0, 1000),
+        attachmentName: input.attachmentName?.trim().slice(0, 200),
+        status: 'pending',
+        createdAt: nowIso,
+      };
+
+      const prevReqs = excusedRequests;
+      setExcusedRequests((prev) => [newReq, ...prev]);
+
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'excused_requests', id), {
+            ...newReq,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setExcusedRequests(prevReqs);
+          surfaceFirestoreFailure(err, OperationType.CREATE, `excused_requests/${id}`, 'Request submission failed.');
+          return { ok: false, error: 'Failed to submit excused absence request.' };
+        }
+      }
+
+      return { ok: true, message: `Excused absence request submitted for ${course.code}.` };
+    },
+    [currentUser, enrollments, courses, excusedRequests, firebaseUser, surfaceFirestoreFailure]
+  );
+
+  const reviewExcusedRequest = useCallback(
+    async (
+      requestId: string,
+      decision: 'approved' | 'denied',
+      reviewerNote: string
+    ): Promise<ActionResult> => {
+      const req = excusedRequests.find((r) => r.id === requestId);
+      if (!req) return { ok: false, error: 'Excused absence request not found.' };
+
+      const nowIso = new Date().toISOString();
+      const prevReqs = excusedRequests;
+      setExcusedRequests((prev) =>
+        prev.map((r) =>
+          r.id === requestId
+            ? {
+                ...r,
+                status: decision,
+                reviewerNote: reviewerNote.trim() || (decision === 'approved' ? 'Excused by instructor.' : 'Not approved.'),
+                reviewedAt: nowIso,
+              }
+            : r
+        )
+      );
+
+      if (decision === 'approved') {
+        const enr = enrollments.find((e) => e.id === req.enrollmentId);
+        if (enr) {
+          const nextAttended = Math.min(enr.totalSessions, enr.sessionsAttended + 1);
+          setEnrollments((prev) =>
+            prev.map((e) =>
+              e.id === enr.id ? { ...e, sessionsAttended: nextAttended } : e
+            )
+          );
+          if (firebaseUser) {
+            updateDoc(doc(db, 'enrollments', enr.id), {
+              sessionsAttended: nextAttended,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+        }
+      }
+
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'excused_requests', requestId), {
+            status: decision,
+            reviewerNote: reviewerNote.trim() || (decision === 'approved' ? 'Excused by instructor.' : 'Not approved.'),
+            reviewedAt: nowIso,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setExcusedRequests(prevReqs);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `excused_requests/${requestId}`, 'Review save failed.');
+          return { ok: false, error: 'Failed to update excused request.' };
+        }
+      }
+
+      return { ok: true, message: `Excused absence request ${decision}.` };
+    },
+    [excusedRequests, enrollments, firebaseUser, surfaceFirestoreFailure]
   );
 
   const enrollInCourse = useCallback(
@@ -1574,15 +2791,71 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const course = courses.find((c) => c.id === courseId);
       if (!course) return { ok: false, error: 'Course not found.' };
 
-      const alreadyEnrolled = enrollments.some(
-        (e) => e.studentId === currentUser.id && e.courseId === courseId
+      // 1. Check active registration holds
+      const blockingHold = holds.find(
+        (h) => h.studentId === currentUser.id && h.active && h.blocksRegistration
       );
-      if (alreadyEnrolled) {
-        return { ok: false, error: 'You are already enrolled in this course.' };
+      if (blockingHold) {
+        return {
+          ok: false,
+          error: `Registration blocked by active ${blockingHold.type} hold: ${blockingHold.title}.`,
+        };
       }
 
-      const currentEnrolled = enrollments.filter((e) => e.studentId === currentUser.id);
-      const currentCredits = currentEnrolled.reduce((sum, e) => {
+      // 2. Check existing active or waitlisted enrollment
+      const alreadyActive = enrollments.some(
+        (e) =>
+          e.studentId === currentUser.id &&
+          e.courseId === courseId &&
+          (e.status === 'enrolled' || e.status === 'waitlisted')
+      );
+      if (alreadyActive) {
+        return { ok: false, error: 'You are already enrolled or waitlisted in this course.' };
+      }
+
+      // 3. Check prerequisites (completed or currently enrolled with passing score)
+      if (course.prerequisites && course.prerequisites.length > 0) {
+        const satisfiedCodes = new Set(
+          enrollments
+            .filter(
+              (e) =>
+                e.studentId === currentUser.id &&
+                (e.status === 'completed' ||
+                  (e.status === 'enrolled' &&
+                    e.hasScores !== false &&
+                    computeCourseAverage(e.scores) >= thresholds.passGrade))
+            )
+            .map((e) => courses.find((c) => c.id === e.courseId)?.code)
+            .filter(Boolean) as string[]
+        );
+        const missing = course.prerequisites.filter((reqCode) => !satisfiedCodes.has(reqCode));
+        if (missing.length > 0) {
+          return {
+            ok: false,
+            error: `Missing prerequisite(s): ${missing.join(', ')}.`,
+          };
+        }
+      }
+
+      // 4. Check schedule conflicts against active term courses
+      const activeStudentEnrollments = enrollments.filter(
+        (e) =>
+          e.studentId === currentUser.id &&
+          e.termId === course.termId &&
+          e.status === 'enrolled'
+      );
+      for (const activeEnr of activeStudentEnrollments) {
+        const existingCourse = courses.find((c) => c.id === activeEnr.courseId);
+        if (existingCourse && doScheduleSlotsConflict(existingCourse.schedule, course.schedule)) {
+          return {
+            ok: false,
+            error: `Time conflict with ${existingCourse.code} (${existingCourse.title}).`,
+          };
+        }
+      }
+
+      // 5. Check 20-credit semester limit
+      const currentCredits = activeStudentEnrollments.reduce((sum, e) => {
         const c = courses.find((item) => item.id === e.courseId);
         return sum + (c?.credits ?? 0);
       }, 0);
@@ -1594,25 +2867,41 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         };
       }
 
-      const enrolledCount = enrollments.filter((e) => e.courseId === courseId).length;
-      if (enrolledCount >= course.maxSeats) {
-        return { ok: false, error: `${course.code} has reached full seat capacity.` };
-      }
+      // 6. Seat capacity & Waitlist logic
+      const enrolledCount = enrollments.filter(
+        (e) => e.courseId === courseId && e.status === 'enrolled'
+      ).length;
+      const isFull = enrolledCount >= course.maxSeats;
+      const existingWaitlistCount = enrollments.filter(
+        (e) => e.courseId === courseId && e.status === 'waitlisted'
+      ).length;
 
       const newId = sanitizeId(`enr-${currentUser.id}-${courseId}`);
+      const status = isFull ? 'waitlisted' : 'enrolled';
+      const waitlistPosition = isFull ? existingWaitlistCount + 1 : undefined;
+
       const newEnrollment: Enrollment = {
         id: newId,
         studentId: currentUser.id,
-        studentUid: firebaseUser ? sanitizeId(firebaseUser.uid) : undefined,
+        studentUid: firebaseUser ? sanitizeId(firebaseUser.uid) : currentUser.id,
         courseId,
-        lecturerUid: course.lecturerUid,
-        scores: { midterm: 75, lab: 78, project: 76, final: 75 },
-        sessionsAttended: 16,
-        totalSessions: 16,
+        lecturerUid: course.lecturerUid ?? course.lecturerId,
+        termId: course.termId,
+        sectionCode: course.sectionCode,
+        status,
+        waitlistPosition,
+        scores: { midterm: 0, lab: 0, project: 0, final: 0 },
+        hasScores: false,
+        sessionsAttended: 0,
+        totalSessions: 0,
         submissionStatus: {},
       };
 
-      setEnrollments((prev) => [...prev, newEnrollment]);
+      const prevEnrollments = enrollments;
+      setEnrollments((prev) => {
+        const withoutOldDropped = prev.filter((e) => e.id !== newId);
+        return [...withoutOldDropped, newEnrollment];
+      });
 
       if (firebaseUser) {
         const uid = sanitizeId(firebaseUser.uid);
@@ -1622,20 +2911,32 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             studentId: currentUser.id,
             studentUid: uid,
             courseId,
-            lecturerUid: course.lecturerUid ?? uid,
+            lecturerUid: course.lecturerUid ?? course.lecturerId ?? uid,
+            termId: course.termId,
+            sectionCode: course.sectionCode,
+            status,
+            waitlistPosition: waitlistPosition ?? 0,
             scores: newEnrollment.scores,
-            sessionsAttended: newEnrollment.sessionsAttended,
-            totalSessions: newEnrollment.totalSessions,
+            hasScores: false,
+            sessionsAttended: 0,
+            totalSessions: 0,
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `enrollments/${newId}`);
+          setEnrollments(prevEnrollments);
+          surfaceFirestoreFailure(err, OperationType.CREATE, `enrollments/${newId}`, 'Enrollment failed.');
+          return { ok: false, error: 'Failed to save enrollment.' };
         }
       }
 
-      return { ok: true, message: `Enrolled in ${course.code} — ${course.title}.` };
+      return {
+        ok: true,
+        message: isFull
+          ? `${course.code} is full. Added to Waitlist Position #${waitlistPosition}.`
+          : `Enrolled in ${course.code} — ${course.title}.`,
+      };
     },
-    [currentUser, courses, enrollments, firebaseUser]
+    [currentUser, courses, holds, enrollments, thresholds, firebaseUser, surfaceFirestoreFailure]
   );
 
   const dropCourse = useCallback(
@@ -1644,34 +2945,96 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       if (!target) return { ok: false, error: 'Enrollment not found.' };
 
       const course = courses.find((c) => c.id === target.courseId);
-      setEnrollments((prev) => prev.filter((e) => e.id !== enrollmentId));
-      setSubmissions((prev) => prev.filter((s) => s.enrollmentId !== enrollmentId));
+      const term = terms.find((t) => t.id === target.termId);
+      const today = new Date().toISOString().slice(0, 10);
+      const nextStatus =
+        term && today > term.addDropDeadline && target.status === 'enrolled'
+          ? 'withdrawn'
+          : 'dropped';
+
+      const nextLetter = nextStatus === 'withdrawn' ? 'W' : 'DR';
+      const prevEnrollments = enrollments;
+
+      // Auto-promote position 1 waitlisted student in local state if an enrolled seat opened
+      const firstWaitlisted =
+        target.status === 'enrolled'
+          ? enrollments
+              .filter((e) => e.courseId === target.courseId && e.status === 'waitlisted')
+              .sort((a, b) => (a.waitlistPosition ?? 999) - (b.waitlistPosition ?? 999))[0]
+          : undefined;
+
+      setEnrollments((prev) =>
+        prev.map((e) => {
+          if (e.id === enrollmentId) {
+            return { ...e, status: nextStatus, letterGrade: nextLetter, waitlistPosition: undefined };
+          }
+          if (firstWaitlisted && e.id === firstWaitlisted.id) {
+            return { ...e, status: 'enrolled', waitlistPosition: undefined };
+          }
+          return e;
+        })
+      );
 
       if (firebaseUser) {
         try {
-          await deleteDoc(doc(db, 'enrollments', enrollmentId));
+          await updateDoc(doc(db, 'enrollments', enrollmentId), {
+            status: nextStatus,
+            letterGrade: nextLetter,
+            updatedAt: serverTimestamp(),
+          });
         } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `enrollments/${enrollmentId}`);
+          setEnrollments(prevEnrollments);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `enrollments/${enrollmentId}`, 'Drop failed.');
+          return { ok: false, error: 'Failed to update enrollment status.' };
         }
       }
 
       return {
         ok: true,
-        message: course ? `Dropped ${course.code} from your schedule.` : 'Course dropped.',
+        message: course
+          ? nextStatus === 'withdrawn'
+            ? `Withdrew from ${course.code} (W recorded on transcript).`
+            : `Dropped ${course.code} from your active schedule.`
+          : 'Course dropped.',
       };
     },
-    [enrollments, courses, firebaseUser]
+    [enrollments, courses, terms, firebaseUser, surfaceFirestoreFailure]
   );
 
   const addCourse = useCallback(
     async (input: AddCourseInput): Promise<ActionResult> => {
       const code = input.code.trim().toUpperCase();
       const title = input.title.trim();
+      const termId = input.termId ?? terms.find((t) => t.status === 'active')?.id ?? 'term-2026-fa';
+      const sectionCode = input.sectionCode?.trim() || 'SEC-01';
       if (!code || !title) {
         return { ok: false, error: 'Course code and title are required.' };
       }
-      if (courses.some((c) => c.code.toUpperCase() === code)) {
-        return { ok: false, error: `Course ${code} already exists in the catalog.` };
+
+      // Conflict detection for instructor and rooms within same term
+      for (const existingCourse of courses.filter((c) => c.termId === termId && !c.archived)) {
+        if (
+          existingCourse.lecturerId === input.lecturerId &&
+          doScheduleSlotsConflict(existingCourse.schedule, input.schedule)
+        ) {
+          return {
+            ok: false,
+            error: `Instructor schedule conflict with ${existingCourse.code} (${existingCourse.sectionCode}).`,
+          };
+        }
+        const roomOverlap = existingCourse.schedule.some((slotA) =>
+          input.schedule.some(
+            (slotB) =>
+              slotA.room.trim().toLowerCase() === slotB.room.trim().toLowerCase() &&
+              doScheduleSlotsConflict([slotA], [slotB])
+          )
+        );
+        if (roomOverlap) {
+          return {
+            ok: false,
+            error: `Classroom double-booking conflict with ${existingCourse.code}.`,
+          };
+        }
       }
 
       const id = sanitizeId(`crs-${Date.now()}`);
@@ -1683,32 +3046,104 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         code: code.slice(0, 24),
         title: title.slice(0, 160),
         department: input.department,
+        termId,
+        sectionCode,
         credits: Math.max(1, Math.min(12, Math.round(input.credits))),
         maxSeats: Math.max(1, Math.min(500, Math.round(input.maxSeats))),
         lecturerId: input.lecturerId,
-        lecturerUid: lecturer?.uid ?? ownerUid,
+        lecturerUid: lecturer?.uid ?? lecturer?.id ?? ownerUid,
         syllabusCompletion: 0,
+        prerequisites: input.prerequisites ?? [],
+        weights: { midterm: 25, lab: 20, project: 25, final: 30 },
+        dropLowestLab: false,
+        gradesLocked: false,
+        archived: false,
+        modules: [],
         schedule: input.schedule,
         deadlines: input.deadlines,
       };
 
+      const prevCourses = courses;
       setCourses((prev) => [newCourse, ...prev]);
 
       if (firebaseUser) {
         try {
           await setDoc(doc(db, 'courses', id), {
             ...newCourse,
-            lecturerUid: lecturer?.uid ?? ownerUid,
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `courses/${id}`);
+          setCourses(prevCourses);
+          surfaceFirestoreFailure(err, OperationType.CREATE, `courses/${id}`, 'Failed to add course.');
+          return { ok: false, error: 'Failed to create course.' };
         }
       }
 
-      return { ok: true, message: `Added ${code} to institutional catalog.` };
+      return { ok: true, message: `Added ${code} (${sectionCode}) to catalog.` };
     },
-    [courses, users, firebaseUser]
+    [courses, terms, users, firebaseUser, surfaceFirestoreFailure]
+  );
+
+  const editCourse = useCallback(
+    async (input: EditCourseInput): Promise<ActionResult> => {
+      const target = courses.find((c) => c.id === input.courseId);
+      if (!target) return { ok: false, error: 'Course not found.' };
+      const lecturer = users.find((u) => u.id === input.lecturerId);
+
+      // Schedule conflict check excluding self
+      for (const other of courses.filter(
+        (c) => c.id !== target.id && c.termId === target.termId && !c.archived
+      )) {
+        if (
+          other.lecturerId === input.lecturerId &&
+          doScheduleSlotsConflict(other.schedule, input.schedule)
+        ) {
+          return {
+            ok: false,
+            error: `Instructor schedule conflict with ${other.code}.`,
+          };
+        }
+      }
+
+      const updated: Course = {
+        ...target,
+        title: input.title.trim() || target.title,
+        department: input.department,
+        credits: Math.max(1, Math.min(12, Math.round(input.credits))),
+        maxSeats: Math.max(1, Math.min(500, Math.round(input.maxSeats))),
+        lecturerId: input.lecturerId,
+        lecturerUid: lecturer?.uid ?? lecturer?.id ?? target.lecturerUid,
+        sectionCode: input.sectionCode.trim() || target.sectionCode,
+        archived: Boolean(input.archived),
+        schedule: input.schedule,
+      };
+
+      const prevCourses = courses;
+      setCourses((prev) => prev.map((c) => (c.id === target.id ? updated : c)));
+
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'courses', target.id), {
+            title: updated.title,
+            department: updated.department,
+            credits: updated.credits,
+            maxSeats: updated.maxSeats,
+            lecturerId: updated.lecturerId,
+            lecturerUid: updated.lecturerUid,
+            sectionCode: updated.sectionCode,
+            archived: updated.archived,
+            schedule: updated.schedule,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setCourses(prevCourses);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `courses/${target.id}`, 'Course update failed.');
+          return { ok: false, error: 'Failed to update course.' };
+        }
+      }
+      return { ok: true, message: `Updated ${target.code} (${updated.sectionCode}).` };
+    },
+    [courses, users, firebaseUser, surfaceFirestoreFailure]
   );
 
   const postAnnouncement = useCallback(
@@ -1740,6 +3175,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         createdAt,
       };
 
+      const prevAnn = announcements;
       setAnnouncements((prev) => [newAnn, ...prev]);
 
       if (firebaseUser) {
@@ -1759,13 +3195,15 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `announcements/${id}`);
+          setAnnouncements(prevAnn);
+          surfaceFirestoreFailure(err, OperationType.CREATE, `announcements/${id}`, 'Failed to publish notice.');
+          return { ok: false, error: 'Failed to publish announcement.' };
         }
       }
 
       return { ok: true, message: 'Announcement published.' };
     },
-    [currentUser, firebaseUser]
+    [currentUser, announcements, firebaseUser, surfaceFirestoreFailure]
   );
 
   const markAnnouncementRead = useCallback(
@@ -1795,6 +3233,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const name = input.name.trim();
       if (!name) return { ok: false, error: 'Display name cannot be empty.' };
 
+      const prevUser = currentUser;
       const updated: User = {
         ...currentUser,
         name: name.slice(0, 120),
@@ -1809,39 +3248,45 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       if (firebaseUser) {
         const authUid = sanitizeId(firebaseUser.uid);
         try {
-          if (currentUser.id === authUid || currentUser.uid === authUid) {
-            await setDoc(
-              doc(db, 'users', authUid),
-              {
-                uid: authUid,
-                email: updated.email,
-                name: updated.name,
-                role: updated.role,
-                department: updated.department,
-                academicId: updated.academicId,
-                updatedAt: serverTimestamp(),
-              },
-              { merge: true }
-            );
+          await setDoc(
+            doc(db, 'users', authUid),
+            {
+              uid: authUid,
+              email: updated.email,
+              name: updated.name,
+              role: updated.role,
+              department: updated.department,
+              academicId: updated.academicId,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+          const pubSnap = await getDoc(doc(db, 'users_public', authUid));
+          if (pubSnap.exists()) {
+            await updateDoc(doc(db, 'users_public', authUid), {
+              name: updated.name,
+              department: updated.department,
+              bio: updated.bio ?? '',
+              updatedAt: serverTimestamp(),
+            });
           }
-          await updateDoc(doc(db, 'users_public', currentUser.id), {
-            name: updated.name,
-            department: updated.department,
-            bio: updated.bio ?? '',
-            updatedAt: serverTimestamp(),
-          });
-          await updateDoc(doc(db, 'users_private', currentUser.id), {
-            phone: updated.phone ?? '',
-            updatedAt: serverTimestamp(),
-          });
+          const privSnap = await getDoc(doc(db, 'users_private', authUid));
+          if (privSnap.exists()) {
+            await updateDoc(doc(db, 'users_private', authUid), {
+              phone: updated.phone ?? '',
+              updatedAt: serverTimestamp(),
+            });
+          }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${currentUser.id}`);
+          setCurrentUser(prevUser);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `users/${authUid}`, 'Failed to save profile.');
+          return { ok: false, error: 'Failed to save profile.' };
         }
       }
 
       return { ok: true, message: 'Profile changes saved.' };
     },
-    [currentUser, firebaseUser]
+    [currentUser, firebaseUser, surfaceFirestoreFailure]
   );
 
   const updateUserPassword = useCallback(
@@ -1862,10 +3307,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         );
         if (hasPasswordProvider) {
           try {
-            const cred = EmailAuthProvider.credential(
-              auth.currentUser.email,
-              currentPassword
-            );
+            const cred = EmailAuthProvider.credential(auth.currentUser.email, currentPassword);
             await reauthenticateWithCredential(auth.currentUser, cred);
             await firebaseUpdatePassword(auth.currentUser, newPassword);
           } catch (error) {
@@ -1879,13 +3321,17 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
+        const authUid = sanitizeId(firebaseUser.uid);
         try {
-          await updateDoc(doc(db, 'users_private', currentUser.id), {
-            passwordUpdatedAt: nowIso,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users_private/${currentUser.id}`);
+          const privSnap = await getDoc(doc(db, 'users_private', authUid));
+          if (privSnap.exists()) {
+            await updateDoc(doc(db, 'users_private', authUid), {
+              passwordUpdatedAt: nowIso,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch {
+          // Non-fatal metadata update
         }
       }
 
@@ -1923,7 +3369,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
       const newUser: User = {
         id,
-        uid: ownerUid,
+        uid: id,
         name: trimmedName,
         email: trimmedEmail,
         role: inferredRole,
@@ -1934,37 +3380,27 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         phone: '',
       };
 
+      const prevUsers = users;
       setUsers((prev) => [newUser, ...prev]);
 
-      const deptCourses = courses.filter((c) => c.department === input.department);
-      const assignedCourses =
-        deptCourses.length > 0 ? deptCourses.slice(0, 2) : courses.slice(0, 2);
-
-      const newEnrollments: Enrollment[] =
-        inferredRole === 'student'
-          ? assignedCourses.map((c, idx) => ({
-              id: sanitizeId(`enr-${Date.now()}-${idx}`),
-              studentId: id,
-              studentUid: ownerUid,
-              courseId: c.id,
-              lecturerUid: c.lecturerUid ?? ownerUid,
-              scores: { midterm: 78, lab: 82, project: 79, final: 81 },
-              sessionsAttended: 14,
-              totalSessions: 16,
-              submissionStatus: {},
-            }))
-          : [];
-
-      if (newEnrollments.length > 0) {
-        setEnrollments((prev) => [...prev, ...newEnrollments]);
-      }
-
       if (firebaseUser) {
+        const cKey = emailToClaimKey(trimmedEmail);
         try {
           const batch = writeBatch(db);
+          batch.set(doc(db, 'pending_claims', cKey), {
+            id: cKey,
+            email: trimmedEmail,
+            userId: id,
+            name: newUser.name,
+            role: newUser.role,
+            department: newUser.department,
+            academicId: newUser.academicId,
+            creditsCompleted: newUser.creditsCompleted ?? 0,
+            updatedAt: serverTimestamp(),
+          });
           batch.set(doc(db, 'users_public', id), {
             id,
-            uid: ownerUid,
+            uid: id,
             name: newUser.name,
             role: newUser.role,
             department: newUser.department,
@@ -1980,28 +3416,25 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             phone: '',
             updatedAt: serverTimestamp(),
           });
-          for (const e of newEnrollments) {
-            batch.set(doc(db, 'enrollments', e.id), {
-              id: e.id,
-              studentId: e.studentId,
-              studentUid: ownerUid,
-              courseId: e.courseId,
-              lecturerUid: e.lecturerUid ?? ownerUid,
-              scores: e.scores,
-              sessionsAttended: e.sessionsAttended,
-              totalSessions: e.totalSessions,
-              updatedAt: serverTimestamp(),
-            });
-          }
           await batch.commit();
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `users_public/${id}`);
+          setUsers(prevUsers);
+          surfaceFirestoreFailure(err, OperationType.WRITE, `users_public/${id}`, 'Failed to add user.');
+          return { ok: false, error: 'Failed to provision user in Firestore.' };
         }
       }
 
+      await appendAuditEntry(
+        'USER_PROVISIONED',
+        id,
+        `${newUser.name} (${newUser.email})`,
+        'None',
+        newUser.role,
+        'Manual user provisioning'
+      );
       return { ok: true, user: newUser };
     },
-    [users, courses, firebaseUser]
+    [users, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
   );
 
   const updateUserRole = useCallback(
@@ -2010,9 +3443,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'Only administrators can modify user roles.' };
       }
       const target = users.find((u) => u.id === userId || u.uid === userId);
-      if (!target) {
-        return { ok: false, error: 'User record not found.' };
-      }
+      if (!target) return { ok: false, error: 'User record not found.' };
       if (
         (target.id === currentUser.id || (target.uid && target.uid === currentUser.uid)) &&
         role !== 'admin'
@@ -2023,15 +3454,15 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         return { ok: true, message: `${target.name} is already assigned to ${role}.` };
       }
 
-      setUsers((prev) =>
-        prev.map((u) => (u.id === target.id ? { ...u, role } : u))
-      );
+      const prevRole = target.role;
+      const prevUsers = users;
+      setUsers((prev) => prev.map((u) => (u.id === target.id ? { ...u, role } : u)));
 
       if (firebaseUser) {
         try {
-          const authTargetUid =
-            target.uid && target.id === target.uid ? target.uid : null;
-          if (authTargetUid) {
+          const authTargetUid = target.uid && target.uid !== target.id ? target.uid : target.id;
+          const userSnap = await getDoc(doc(db, 'users', authTargetUid));
+          if (userSnap.exists()) {
             await setDoc(
               doc(db, 'users', authTargetUid),
               {
@@ -2045,6 +3476,21 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
               },
               { merge: true }
             );
+            if (role === 'admin') {
+              await setDoc(doc(db, 'admins', authTargetUid), {
+                uid: authTargetUid,
+                email: target.email,
+                createdAt: serverTimestamp(),
+              });
+            }
+          }
+          const cKey = emailToClaimKey(target.email);
+          const claimSnap = await getDoc(doc(db, 'pending_claims', cKey));
+          if (claimSnap.exists()) {
+            await updateDoc(doc(db, 'pending_claims', cKey), {
+              role,
+              updatedAt: serverTimestamp(),
+            });
           }
           const pubSnap = await getDoc(doc(db, 'users_public', target.id));
           if (pubSnap.exists()) {
@@ -2054,13 +3500,383 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${target.id}`);
+          setUsers(prevUsers);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `users/${target.id}`, 'Role update failed.');
+          return { ok: false, error: 'Failed to persist role change.' };
         }
       }
 
+      await appendAuditEntry(
+        'ROLE_CHANGED',
+        target.id,
+        `${target.name} (${target.email})`,
+        prevRole,
+        role,
+        'Administrator role assignment update'
+      );
       return { ok: true, message: `Updated ${target.name}'s role to ${role}.` };
     },
-    [currentUser, users, firebaseUser]
+    [currentUser, users, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
+  );
+
+  const bulkImportUsers = useCallback(
+    async (rows: ParsedUserRow[]): Promise<BulkImportSummary> => {
+      let importedCount = 0;
+      for (const row of rows) {
+        const res = await addUser({
+          name: row.name,
+          email: row.email,
+          department: row.department,
+        });
+        if (res.ok) importedCount += 1;
+      }
+      return {
+        ok: importedCount > 0,
+        importedCount,
+        message: `Imported ${importedCount} of ${rows.length} validated user rows.`,
+        error: importedCount === 0 ? 'No new users imported (check duplicates).' : undefined,
+      };
+    },
+    [addUser]
+  );
+
+  const bulkImportCourses = useCallback(
+    async (rows: ParsedCourseRow[]): Promise<BulkImportSummary> => {
+      let importedCount = 0;
+      const defaultLec = users.find((u) => u.role === 'lecturer')?.id ?? 'lec-1';
+      for (const row of rows) {
+        const lecLookup = (row.lecturerEmailOrId ?? row.lecturerEmail ?? '').toLowerCase();
+        const matchedLec = users.find(
+          (u) => u.role === 'lecturer' && (u.id === lecLookup || u.email.toLowerCase() === lecLookup)
+        );
+        const res = await addCourse({
+          code: row.code,
+          title: row.title,
+          department: row.department,
+          credits: row.credits,
+          maxSeats: row.maxSeats,
+          lecturerId: matchedLec?.id ?? defaultLec,
+          schedule: [
+            { day: 'Mon', startTime: '09:00', endTime: '10:30', room: 'Hall B-101' },
+          ],
+          deadlines: [],
+        });
+        if (res.ok) importedCount += 1;
+      }
+      return {
+        ok: importedCount > 0,
+        importedCount,
+        message: `Imported ${importedCount} of ${rows.length} validated courses.`,
+        error: importedCount === 0 ? 'No courses imported (check code/conflict rules).' : undefined,
+      };
+    },
+    [users, addCourse]
+  );
+
+  const payInvoice = useCallback(
+    async (invoiceId: string): Promise<ActionResult> => {
+      const target = invoices.find((i) => i.id === invoiceId);
+      if (!target) return { ok: false, error: 'Invoice not found.' };
+      if (target.status !== 'due') {
+        return { ok: false, error: 'Only outstanding invoices can be paid.' };
+      }
+      const paidAt = new Date().toISOString().slice(0, 10);
+      const receiptNumber = `RCP-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 8999)}`;
+      const prevInvoices = invoices;
+
+      setInvoices((prev) =>
+        prev.map((inv) =>
+          inv.id === invoiceId
+            ? { ...inv, status: 'paid', paidAt, receiptNumber }
+            : inv
+        )
+      );
+
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'financial_invoices', invoiceId), {
+            status: 'paid',
+            paidAt,
+            receiptNumber,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setInvoices(prevInvoices);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `financial_invoices/${invoiceId}`, 'Payment update failed.');
+          return { ok: false, error: 'Failed to record payment.' };
+        }
+      }
+      return { ok: true, message: `Payment recorded. Receipt ${receiptNumber}.` };
+    },
+    [invoices, firebaseUser, surfaceFirestoreFailure]
+  );
+
+  const placeHold = useCallback(
+    async (input: PlaceHoldInput): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        return { ok: false, error: 'Only administrators can place institutional holds.' };
+      }
+      const student = users.find((u) => u.id === input.studentId);
+      if (!student) return { ok: false, error: 'Student not found.' };
+
+      const id = sanitizeId(`hold-${Date.now()}`);
+      const nowIso = new Date().toISOString();
+      const newHold: Hold = {
+        id,
+        studentId: student.id,
+        studentUid: student.uid ?? student.id,
+        type: input.type,
+        title: input.title.trim().slice(0, 140),
+        reason: input.reason.trim().slice(0, 500),
+        blocksRegistration: input.blocksRegistration,
+        blocksTranscript: input.blocksTranscript,
+        active: true,
+        placedBy: currentUser.name,
+        placedAt: nowIso,
+      };
+      const prevHolds = holds;
+      setHolds((prev) => [newHold, ...prev]);
+
+      if (firebaseUser) {
+        try {
+          await setDoc(doc(db, 'holds', id), {
+            ...newHold,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setHolds(prevHolds);
+          surfaceFirestoreFailure(err, OperationType.CREATE, `holds/${id}`, 'Failed to place hold.');
+          return { ok: false, error: 'Failed to place hold.' };
+        }
+      }
+      await appendAuditEntry(
+        'HOLD_PLACED',
+        student.id,
+        `${student.name} (${newHold.title})`,
+        'Clear',
+        'Active Hold',
+        newHold.reason
+      );
+      return { ok: true, message: `Placed ${newHold.type} hold on ${student.name}.` };
+    },
+    [currentUser, users, holds, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
+  );
+
+  const resolveHold = useCallback(
+    async (holdId: string, resolutionNote: string): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        return { ok: false, error: 'Only administrators can release institutional holds.' };
+      }
+      const target = holds.find((h) => h.id === holdId);
+      if (!target) return { ok: false, error: 'Hold record not found.' };
+
+      const nowIso = new Date().toISOString();
+      const prevHolds = holds;
+      setHolds((prev) =>
+        prev.map((h) =>
+          h.id === holdId
+            ? { ...h, active: false, resolvedAt: nowIso, resolvedBy: currentUser.name }
+            : h
+        )
+      );
+
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'holds', holdId), {
+            active: false,
+            resolvedAt: nowIso,
+            resolvedBy: currentUser.name,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setHolds(prevHolds);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `holds/${holdId}`, 'Hold release failed.');
+          return { ok: false, error: 'Failed to release hold.' };
+        }
+      }
+      await appendAuditEntry(
+        'HOLD_RESOLVED',
+        target.studentId,
+        target.title,
+        'Active Hold',
+        'Resolved',
+        resolutionNote.trim() || 'Cleared by registrar'
+      );
+      return { ok: true, message: `Released hold "${target.title}".` };
+    },
+    [currentUser, holds, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
+  );
+
+  const overrideGrade = useCallback(
+    async (
+      enrollmentId: string,
+      newScores: AssessmentScores,
+      reason: string
+    ): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        return { ok: false, error: 'Only administrators can issue official grade overrides.' };
+      }
+      if (reason.trim().length < 5) {
+        return { ok: false, error: 'A documented reason (min 5 chars) is required for grade overrides.' };
+      }
+      const enr = enrollments.find((e) => e.id === enrollmentId);
+      if (!enr) return { ok: false, error: 'Enrollment not found.' };
+      const course = courses.find((c) => c.id === enr.courseId);
+      const student = users.find((u) => u.id === enr.studentId);
+
+      const previousScores = enr.scores;
+      const clamped: AssessmentScores = {
+        midterm: Math.max(0, Math.min(100, Math.round(newScores.midterm))),
+        lab: Math.max(0, Math.min(100, Math.round(newScores.lab))),
+        project: Math.max(0, Math.min(100, Math.round(newScores.project))),
+        final: Math.max(0, Math.min(100, Math.round(newScores.final))),
+      };
+      const nextAvg = computeCourseAverage(clamped, course?.weights);
+      const nextLetter = scoreToLetterGrade(nextAvg);
+      const ovId = sanitizeId(`ov-${Date.now()}`);
+      const nowIso = new Date().toISOString();
+
+      const newOverride: GradeOverride = {
+        id: ovId,
+        enrollmentId,
+        studentId: enr.studentId,
+        studentUid: enr.studentUid ?? enr.studentId,
+        courseId: enr.courseId,
+        previousScores,
+        newScores: clamped,
+        reason: reason.trim(),
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        createdAt: nowIso,
+      };
+
+      const prevEnrollments = enrollments;
+      setEnrollments((prev) =>
+        prev.map((e) =>
+          e.id === enrollmentId
+            ? { ...e, scores: clamped, hasScores: true, letterGrade: nextLetter }
+            : e
+        )
+      );
+      setGradeOverrides((prev) => [newOverride, ...prev]);
+
+      if (firebaseUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'enrollments', enrollmentId), {
+            scores: clamped,
+            hasScores: true,
+            letterGrade: nextLetter,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(
+            doc(db, 'grades', sanitizeId(`grd-${enrollmentId}`)),
+            {
+              scores: clamped,
+              average: nextAvg,
+              letterGrade: nextLetter,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+          batch.set(doc(db, 'grade_overrides', ovId), {
+            ...newOverride,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          setEnrollments(prevEnrollments);
+          surfaceFirestoreFailure(err, OperationType.WRITE, `grade_overrides/${ovId}`, 'Grade override failed.');
+          return { ok: false, error: 'Failed to persist grade override.' };
+        }
+      }
+
+      await appendAuditEntry(
+        'GRADE_OVERRIDE',
+        enr.id,
+        `${student?.name ?? enr.studentId} · ${course?.code ?? enr.courseId}`,
+        `Avg ${computeCourseAverage(previousScores, course?.weights)} (${scoreToLetterGrade(computeCourseAverage(previousScores, course?.weights))})`,
+        `Avg ${nextAvg} (${nextLetter})`,
+        reason.trim()
+      );
+      return { ok: true, message: `Official grade override recorded (${nextAvg}% · ${nextLetter}).` };
+    },
+    [currentUser, enrollments, courses, users, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
+  );
+
+  const advanceApplication = useCallback(
+    async (
+      applicationId: string,
+      nextStatus: AdmissionStatus,
+      notes?: string
+    ): Promise<ActionResult> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        return { ok: false, error: 'Only administrators can advance admissions records.' };
+      }
+      const app = admissions.find((a) => a.id === applicationId);
+      if (!app) return { ok: false, error: 'Application not found.' };
+
+      let provisionedUserId = app.provisionedUserId;
+      if (nextStatus === 'Enrolled' && !provisionedUserId) {
+        const res = await addUser({
+          name: app.applicantName,
+          email: app.email.includes('@student') ? app.email : `${app.email.split('@')[0]}@student.edu`,
+          department: app.department,
+        });
+        if (res.ok && res.user) {
+          provisionedUserId = res.user.id;
+        }
+      }
+
+      const prevStatus = app.status;
+      const prevApps = admissions;
+      setAdmissions((prev) =>
+        prev.map((a) =>
+          a.id === applicationId
+            ? {
+                ...a,
+                status: nextStatus,
+                reviewedBy: currentUser.name,
+                provisionedUserId,
+                notes: notes !== undefined ? notes : a.notes,
+              }
+            : a
+        )
+      );
+
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'admissions', applicationId), {
+            status: nextStatus,
+            reviewedBy: currentUser.name,
+            ...(provisionedUserId ? { provisionedUserId } : {}),
+            ...(notes !== undefined ? { notes } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setAdmissions(prevApps);
+          surfaceFirestoreFailure(err, OperationType.UPDATE, `admissions/${applicationId}`, 'Admission update failed.');
+          return { ok: false, error: 'Failed to update application.' };
+        }
+      }
+
+      await appendAuditEntry(
+        'ADMISSION_STAGE',
+        applicationId,
+        app.applicantName,
+        prevStatus,
+        nextStatus,
+        notes || `Moved application to ${nextStatus}`
+      );
+      return {
+        ok: true,
+        message:
+          nextStatus === 'Enrolled'
+            ? `${app.applicantName} enrolled and provisioned into institutional directory.`
+            : `Application moved to ${nextStatus}.`,
+      };
+    },
+    [currentUser, admissions, addUser, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
   );
 
   const updateThresholds = useCallback(
@@ -2087,14 +3903,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             ...next,
             updatedAt: serverTimestamp(),
           }).catch((err) =>
-            handleFirestoreError(err, OperationType.WRITE, 'settings/thresholds')
+            surfaceFirestoreFailure(err, OperationType.WRITE, 'settings/thresholds', 'Settings update failed.')
           );
         }
-
         return next;
       });
     },
-    [firebaseUser]
+    [firebaseUser, surfaceFirestoreFailure]
   );
 
   const resetThresholds = useCallback(() => {
@@ -2104,12 +3919,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         ...DEFAULT_THRESHOLDS,
         updatedAt: serverTimestamp(),
       }).catch((err) =>
-        handleFirestoreError(err, OperationType.WRITE, 'settings/thresholds')
+        surfaceFirestoreFailure(err, OperationType.WRITE, 'settings/thresholds', 'Settings reset failed.')
       );
     }
-  }, [firebaseUser]);
+  }, [firebaseUser, surfaceFirestoreFailure]);
 
-  const readAnnouncementIds = React.useMemo(() => {
+  const readAnnouncementIds = useMemo(() => {
     const set = new Set<string>();
     if (!currentUser) return set;
     const prefix = `${currentUser.id}::`;
@@ -2121,6 +3936,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     return set;
   }, [readIdsList, currentUser]);
 
+  const userRole = currentUser?.role ?? null;
+  const dockContextValue = useMemo<AcademicDockContextValue>(
+    () => ({ userRole, activeRoute, navigate }),
+    [userRole, activeRoute, navigate]
+  );
+
   return (
     <AcademicContext.Provider
       value={{
@@ -2130,43 +3951,78 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         isLoadingData,
         activeRoute,
         darkMode,
+        lastErrorBanner,
+        clearErrorBanner,
+        pendingGradebookTarget,
+        clearPendingGradebookTarget,
+        openGradebookFor,
+        terms,
         users,
         courses,
         enrollments,
         submissions,
+        attendanceSessions,
+        attendanceReceipts,
+        excusedRequests,
+        invoices,
+        holds,
+        admissions,
+        gradeOverrides,
+        auditLogs,
         announcements,
         readAnnouncementIds,
         thresholds,
         activeSessionNumbers,
         currentRollCall,
-        login,
+        signInWithEmail,
+        registerWithEmail,
+        resetPassword,
         signInWithGoogle,
+        enterSandbox,
         switchPersona,
         logout,
         navigate,
         toggleDarkMode,
+        createTerm,
+        updateTerm,
         updateEnrollmentScore,
+        lockCourseGrades,
+        updateCourseWeights,
         markRollCall,
+        markAllPresent,
         checkInWithQr,
         startNewSession,
         updateSyllabusCompletion,
-        toggleSubmissionStatus,
+        updateCourseModules,
+        addCourseDeadline,
         submitAssignment,
         reviewSubmission,
+        submitExcusedRequest,
+        reviewExcusedRequest,
         enrollInCourse,
         dropCourse,
         addCourse,
+        editCourse,
         postAnnouncement,
         markAnnouncementRead,
         updateProfile,
         updateUserPassword,
         addUser,
         updateUserRole,
+        bulkImportUsers,
+        bulkImportCourses,
+        payInvoice,
+        placeHold,
+        resolveHold,
+        overrideGrade,
+        advanceApplication,
         updateThresholds,
         resetThresholds,
       }}
     >
-      {children}
+      <AcademicDockContext.Provider value={dockContextValue}>
+        {children}
+      </AcademicDockContext.Provider>
     </AcademicContext.Provider>
   );
 }
@@ -2174,5 +4030,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 export function useAcademic() {
   const ctx = useContext(AcademicContext);
   if (!ctx) throw new Error('useAcademic must be used inside AcademicProvider');
+  return ctx;
+}
+
+export function useAcademicDock() {
+  const ctx = useContext(AcademicDockContext);
+  if (!ctx) throw new Error('useAcademicDock must be used inside AcademicProvider');
   return ctx;
 }
