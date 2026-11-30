@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Cloud, KeyRound, LogOut, UserCheck } from 'lucide-react';
+import { Cloud, KeyRound, LogOut, Smartphone, UserCheck } from 'lucide-react';
 import { useAcademic } from '../context/AcademicContext';
 import { Department } from '../types/academic';
+import { triggerHaptic } from '../utils/haptics';
 import { ModalDialog } from './ModalDialog';
 import { SWISS_TAP_TRANSITION } from './SwissMotion';
 import { ThemeToggleIcon } from './ThemeToggleIcon';
@@ -20,7 +21,9 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
     firebaseUser,
     cloudSyncStatus,
     darkMode,
+    hapticsEnabled,
     toggleDarkMode,
+    toggleHaptics,
     updateProfile,
     updateUserPassword,
     signInWithGoogle,
@@ -69,6 +72,7 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
   const handleSavePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (newPw !== confirmPw) {
+      triggerHaptic('error');
       setPwMsg({ type: 'err', text: 'New password and confirmation do not match.' });
       return;
     }
@@ -96,7 +100,10 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
           type="button"
           whileTap={{ scale: 0.98 }}
           transition={SWISS_TAP_TRANSITION}
-          onClick={() => setTab('profile')}
+          onClick={() => {
+            triggerHaptic('light');
+            setTab('profile');
+          }}
           className={`flex-1 rounded-md py-2 text-xs font-medium transition-colors ${
             tab === 'profile'
               ? 'bg-[#0A0A0A] text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]'
@@ -109,7 +116,10 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
           type="button"
           whileTap={{ scale: 0.98 }}
           transition={SWISS_TAP_TRANSITION}
-          onClick={() => setTab('security')}
+          onClick={() => {
+            triggerHaptic('light');
+            setTab('security');
+          }}
           className={`flex-1 rounded-md py-2 text-xs font-medium transition-colors ${
             tab === 'security'
               ? 'bg-[#0A0A0A] text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]'
@@ -122,7 +132,10 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
           type="button"
           whileTap={{ scale: 0.98 }}
           transition={SWISS_TAP_TRANSITION}
-          onClick={() => setTab('workspace')}
+          onClick={() => {
+            triggerHaptic('light');
+            setTab('workspace');
+          }}
           className={`flex-1 rounded-md py-2 text-xs font-medium transition-colors ${
             tab === 'workspace'
               ? 'bg-[#0A0A0A] text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]'
@@ -392,6 +405,37 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
             </div>
           )}
 
+          {/* Haptic Feedback Preference */}
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-4 py-3 dark:border-[#262626] dark:bg-[#0A0A0A]">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Smartphone className="h-4 w-4 shrink-0 text-[#0A0A0A] dark:text-[#FAFAFA]" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+                  Haptic Feedback
+                </div>
+                <div className="text-[11px] text-[#737373] dark:text-[#A3A3A3]">
+                  Tactile response on navigation, search, and submissions
+                </div>
+              </div>
+            </div>
+            <motion.button
+              type="button"
+              role="switch"
+              aria-checked={hapticsEnabled}
+              aria-label="Toggle haptic feedback"
+              whileTap={{ scale: 0.97 }}
+              transition={SWISS_TAP_TRANSITION}
+              onClick={toggleHaptics}
+              className={`inline-flex h-9 min-w-[68px] shrink-0 items-center justify-center rounded-lg border px-3 font-mono-tabular text-[11px] font-semibold transition-colors ${
+                hapticsEnabled
+                  ? 'border-[#16A34A] bg-[#16A34A] text-white dark:border-[#254117] dark:bg-[#254117]'
+                  : 'border-[#E5E5E5] bg-white text-[#737373] dark:border-[#262626] dark:bg-[#141414] dark:text-[#A3A3A3]'
+              }`}
+            >
+              {hapticsEnabled ? 'On' : 'Off'}
+            </motion.button>
+          </div>
+
           {/* Theme + Sign Out Row */}
           <div className="grid grid-cols-2 gap-2 border-t border-[#E5E5E5] pt-4 dark:border-[#262626]">
             <motion.button
@@ -409,6 +453,7 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
               whileTap={{ scale: 0.98 }}
               transition={SWISS_TAP_TRANSITION}
               onClick={() => {
+                triggerHaptic('heavy');
                 onClose();
                 void logout();
               }}

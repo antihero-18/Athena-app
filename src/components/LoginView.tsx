@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { ArrowRight, Cloud, FlaskConical, KeyRound, UserPlus } from 'lucide-react';
 import { useAcademic } from '../context/AcademicContext';
 import { Department } from '../types/academic';
+import { triggerHaptic } from '../utils/haptics';
 import { SWISS_EASE } from '../utils/metrics';
 import { AthenaMark } from './AthenaMark';
 import { SWISS_TAP_TRANSITION } from './SwissMotion';
@@ -73,6 +74,7 @@ export function LoginView() {
   };
 
   const handleGoogleLogin = async () => {
+    triggerHaptic('medium');
     setError(null);
     setNotice(null);
     setGoogleLoading(true);
@@ -145,8 +147,10 @@ export function LoginView() {
               whileTap={{ scale: 0.98 }}
               transition={SWISS_TAP_TRANSITION}
               onClick={() => {
+                triggerHaptic('light');
                 setMode('signin');
                 setError(null);
+                setNotice(null);
               }}
               className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
                 mode === 'signin'
@@ -161,8 +165,10 @@ export function LoginView() {
               whileTap={{ scale: 0.98 }}
               transition={SWISS_TAP_TRANSITION}
               onClick={() => {
+                triggerHaptic('light');
                 setMode('signup');
                 setError(null);
+                setNotice(null);
               }}
               className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
                 mode === 'signup'
@@ -188,7 +194,10 @@ export function LoginView() {
                     id="login-name"
                     type="text"
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      if (error) setError(null);
+                    }}
                     placeholder="Maya Lin"
                     autoComplete="name"
                     className="h-10 w-full rounded-lg border border-[#E5E5E5] bg-white px-3 text-sm text-[#0A0A0A] placeholder:text-[#A3A3A3] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:focus:border-[#FAFAFA]"
@@ -232,7 +241,7 @@ export function LoginView() {
                   setEmail(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="name@student.edu"
+                placeholder="you@university.edu"
                 autoComplete="email"
                 className="h-11 w-full rounded-lg border border-[#E5E5E5] bg-white px-3.5 text-sm text-[#0A0A0A] placeholder:text-[#A3A3A3] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:placeholder:text-[#525252] dark:focus:border-[#FAFAFA]"
               />
@@ -354,7 +363,7 @@ export function LoginView() {
         </div>
 
         <p className="mt-6 text-center text-xs text-[#737373] dark:text-[#737373]">
-          Routing handles: @student · @lecturer · @admin
+          Standard emails register as Student · @lecturer &amp; @admin map automatically
         </p>
       </div>
     </motion.div>

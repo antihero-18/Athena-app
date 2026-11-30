@@ -92,6 +92,7 @@ import {
   sanitizeId,
   saveLocalState,
 } from '../utils/academicHelpers';
+import { setHapticsEnabled as setGlobalHapticsEnabled, triggerHaptic } from '../utils/haptics';
 import { ParsedCourseRow, ParsedUserRow } from '../utils/imports';
 import {
   computeCourseAverage,
@@ -107,6 +108,52 @@ export interface ActionResult {
   ok: boolean;
   error?: string;
   message?: string;
+}
+
+const STANDARD_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function formatFirebaseAuthError(error: unknown, fallback: string): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '')
+      : '';
+  const msg = error instanceof Error ? error.message : '';
+
+  if (code === 'auth/operation-not-allowed' || msg.includes('auth/operation-not-allowed')) {
+    return 'Email/Password authentication is not enabled in Firebase Authentication yet. Use "Continue with Google (Cloud Sync)" below, or ask the administrator to enable Email/Password in the Firebase Console.';
+  }
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return 'Invalid email or password.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return 'An account with this email already exists. Switch to Sign In or use Continue with Google.';
+  }
+  if (code === 'auth/weak-password') {
+    return 'Password must be at least 8 characters.';
+  }
+  if (code === 'auth/invalid-email') {
+    return 'Please enter a valid email address.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'Too many authentication attempts. Please wait a moment before trying again.';
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Google Sign-In was closed before completion.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Sign-in pop-up was blocked by your browser. Please allow pop-ups and try again.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This app domain is not yet authorized in Firebase Authentication settings.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while reaching Firebase Authentication. Check your connection and try again.';
+  }
+  return msg || fallback;
 }
 
 interface AddUserInput {
@@ -192,6 +239,7 @@ interface AcademicContextValue {
   isLoadingData: boolean;
   activeRoute: string;
   darkMode: boolean;
+  hapticsEnabled: boolean;
   lastErrorBanner: string | null;
   clearErrorBanner: () => void;
   pendingGradebookTarget: { courseId: string; studentId?: string } | null;
@@ -224,6 +272,7 @@ interface AcademicContextValue {
   logout: () => Promise<void>;
   navigate: (route: string) => void;
   toggleDarkMode: (event?: React.MouseEvent<HTMLElement>) => void;
+  toggleHaptics: () => void;
   createTerm: (term: Omit<AcademicTerm, 'id'>) => Promise<ActionResult>;
   updateTerm: (term: AcademicTerm) => Promise<ActionResult>;
   updateEnrollmentScore: (
@@ -320,11 +369,21 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
   const [activeRoute, setActiveRoute] = useState<string>('/');
   const [darkMode, setDarkMode] = useState<boolean>(initialLocal?.darkMode ?? false);
+  const [hapticsEnabled, setHapticsEnabledState] = useState<boolean>(() => {
+    const initial = initialLocal?.hapticsEnabled ?? true;
+    setGlobalHapticsEnabled(initial);
+    return initial;
+  });
 
   const currentUserRef = useRef<User | null>(currentUser);
   currentUserRef.current = currentUser;
   const activeRouteRef = useRef<string>(activeRoute);
   activeRouteRef.current = activeRoute;
+  const pendingSignupMetaRef = useRef<{ name: string; department: Department } | null>(null);
+  const ensureRoleInFlightRef = useRef<{
+    uid: string;
+    promise: Promise<{ role: Role; linkedId: string | null; userRecord: User }>;
+  } | null>(null);
   const [lastErrorBanner, setLastErrorBanner] = useState<string | null>(null);
   const [pendingGradebookTarget, setPendingGradebookTarget] = useState<{
     courseId: string;
@@ -441,6 +500,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     }
   }, [darkMode]);
 
+  // Sync global haptics preference flag
+  useEffect(() => {
+    setGlobalHapticsEnabled(hapticsEnabled);
+  }, [hapticsEnabled]);
+
   // Persist local fallback continuously
   useEffect(() => {
     saveLocalState({
@@ -461,6 +525,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       readIds: readIdsList,
       thresholds,
       darkMode,
+      hapticsEnabled,
     });
   }, [
     users,
@@ -480,6 +545,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     readIdsList,
     thresholds,
     darkMode,
+    hapticsEnabled,
   ]);
 
   useEffect(() => {
@@ -493,159 +559,174 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       overrideMeta?: { name?: string; department?: Department }
     ): Promise<{ role: Role; linkedId: string | null; userRecord: User }> => {
       const uid = sanitizeId(fbUser.uid);
-      const email = (fbUser.email || `${uid}@student.edu`).trim().toLowerCase();
-      const userRef = doc(db, 'users', uid);
 
-      try {
-        const userSnap = await getDoc(userRef);
-        if (userSnap.exists()) {
-          const data = userSnap.data();
-          const dbRole: Role =
-            data.role === 'admin' || data.role === 'lecturer' || data.role === 'student'
-              ? data.role
-              : 'student';
-          const linkedId =
-            typeof data.linkedId === 'string' && data.linkedId ? data.linkedId : null;
-          const canonicalId = linkedId || uid;
-          const record: User = {
-            id: canonicalId,
-            uid,
-            linkedId: linkedId ?? undefined,
-            name:
-              typeof data.name === 'string' && data.name.trim()
-                ? data.name
-                : fbUser.displayName || formatNameFromEmail(email),
-            email: typeof data.email === 'string' && data.email ? data.email : email,
-            role: dbRole,
-            department: (data.department as Department) || 'Computer Science',
-            academicId:
-              typeof data.academicId === 'string' && data.academicId
-                ? data.academicId
-                : dbRole === 'admin'
-                ? 'ADM-001'
-                : dbRole === 'lecturer'
-                ? 'FAC-201'
-                : 'STU-2501',
-            creditsCompleted:
-              typeof data.creditsCompleted === 'number'
-                ? data.creditsCompleted
-                : dbRole === 'student'
-                ? 64
-                : undefined,
-          };
-          return { role: dbRole, linkedId, userRecord: record };
-        }
-
-        // Check pre-provisioned institutional claim for this email
-        const claimKey = emailToClaimKey(email);
-        let claimData: Record<string, unknown> | null = null;
-        try {
-          const claimSnap = await getDoc(doc(db, 'pending_claims', claimKey));
-          if (claimSnap.exists()) {
-            claimData = claimSnap.data();
-          }
-        } catch {
-          claimData = null;
-        }
-
-        const initialRole: Role =
-          claimData &&
-          (claimData.role === 'admin' ||
-            claimData.role === 'lecturer' ||
-            claimData.role === 'student')
-            ? claimData.role
-            : resolveInitialFirebaseRole(email, fbUser.emailVerified);
-        const linkedId =
-          claimData && typeof claimData.userId === 'string' ? claimData.userId : null;
-        const displayName = (
-          overrideMeta?.name ||
-          (typeof claimData?.name === 'string' ? claimData.name : '') ||
-          fbUser.displayName ||
-          formatNameFromEmail(email)
-        ).slice(0, 120);
-        const department: Department =
-          overrideMeta?.department ||
-          (claimData?.department as Department) ||
-          'Computer Science';
-        const academicId =
-          typeof claimData?.academicId === 'string'
-            ? claimData.academicId
-            : initialRole === 'admin'
-            ? 'ADM-001'
-            : initialRole === 'lecturer'
-            ? `FAC-${Math.floor(200 + Math.random() * 90)}`
-            : `STU-${Math.floor(2500 + Math.random() * 400)}`;
-        const creditsCompleted =
-          typeof claimData?.creditsCompleted === 'number'
-            ? claimData.creditsCompleted
-            : initialRole === 'student'
-            ? 0
-            : undefined;
-
-        const userDocPayload: Record<string, unknown> = {
-          uid,
-          email,
-          name: displayName,
-          role: initialRole,
-          department,
-          academicId,
-          updatedAt: serverTimestamp(),
-        };
-        if (linkedId) {
-          userDocPayload.linkedId = linkedId;
-          userDocPayload.claimKey = claimKey;
-        }
-        if (creditsCompleted !== undefined) {
-          userDocPayload.creditsCompleted = creditsCompleted;
-        }
-
-        await setDoc(userRef, userDocPayload);
-
-        const pubSnap = await getDoc(doc(db, 'users_public', uid));
-        if (!pubSnap.exists()) {
-          await setDoc(doc(db, 'users_public', uid), {
-            id: uid,
-            uid,
-            name: displayName,
-            role: initialRole,
-            department,
-            academicId,
-            creditsCompleted: creditsCompleted ?? 0,
-            bio: `ATHENA Academic ${initialRole}.`,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        const privSnap = await getDoc(doc(db, 'users_private', uid));
-        if (!privSnap.exists()) {
-          await setDoc(doc(db, 'users_private', uid), {
-            id: uid,
-            ownerUid: uid,
-            email,
-            phone: '',
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        const canonicalId = linkedId || uid;
-        return {
-          role: initialRole,
-          linkedId,
-          userRecord: {
-            id: canonicalId,
-            uid,
-            linkedId: linkedId ?? undefined,
-            name: displayName,
-            email,
-            role: initialRole,
-            department,
-            academicId,
-            creditsCompleted,
-          },
-        };
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+      if (ensureRoleInFlightRef.current && ensureRoleInFlightRef.current.uid === uid) {
+        return ensureRoleInFlightRef.current.promise;
       }
+
+      const run = (async (): Promise<{ role: Role; linkedId: string | null; userRecord: User }> => {
+        const effectiveMeta = overrideMeta ?? pendingSignupMetaRef.current ?? undefined;
+        const email = (fbUser.email || `${uid}@student.edu`).trim().toLowerCase();
+        const userRef = doc(db, 'users', uid);
+
+        try {
+          const userSnap = await getDoc(userRef);
+          if (userSnap.exists()) {
+            const data = userSnap.data();
+            const dbRole: Role =
+              data.role === 'admin' || data.role === 'lecturer' || data.role === 'student'
+                ? data.role
+                : 'student';
+            const linkedId =
+              typeof data.linkedId === 'string' && data.linkedId ? data.linkedId : null;
+            const canonicalId = linkedId || uid;
+            const record: User = {
+              id: canonicalId,
+              uid,
+              linkedId: linkedId ?? undefined,
+              name:
+                typeof data.name === 'string' && data.name.trim()
+                  ? data.name
+                  : fbUser.displayName || formatNameFromEmail(email),
+              email: typeof data.email === 'string' && data.email ? data.email : email,
+              role: dbRole,
+              department: (data.department as Department) || 'Computer Science',
+              academicId:
+                typeof data.academicId === 'string' && data.academicId
+                  ? data.academicId
+                  : dbRole === 'admin'
+                  ? 'ADM-001'
+                  : dbRole === 'lecturer'
+                  ? 'FAC-201'
+                  : 'STU-2501',
+              creditsCompleted:
+                typeof data.creditsCompleted === 'number'
+                  ? data.creditsCompleted
+                  : dbRole === 'student'
+                  ? 64
+                  : undefined,
+            };
+            return { role: dbRole, linkedId, userRecord: record };
+          }
+
+          // Check pre-provisioned institutional claim for this email
+          const claimKey = emailToClaimKey(email);
+          let claimData: Record<string, unknown> | null = null;
+          try {
+            const claimSnap = await getDoc(doc(db, 'pending_claims', claimKey));
+            if (claimSnap.exists()) {
+              claimData = claimSnap.data();
+            }
+          } catch {
+            claimData = null;
+          }
+
+          const initialRole: Role =
+            claimData &&
+            (claimData.role === 'admin' ||
+              claimData.role === 'lecturer' ||
+              claimData.role === 'student')
+              ? claimData.role
+              : resolveInitialFirebaseRole(email, fbUser.emailVerified);
+          const linkedId =
+            claimData && typeof claimData.userId === 'string' ? claimData.userId : null;
+          const displayName = (
+            effectiveMeta?.name ||
+            (typeof claimData?.name === 'string' ? claimData.name : '') ||
+            fbUser.displayName ||
+            formatNameFromEmail(email)
+          ).slice(0, 120);
+          const department: Department =
+            effectiveMeta?.department ||
+            (claimData?.department as Department) ||
+            'Computer Science';
+          const academicId =
+            typeof claimData?.academicId === 'string'
+              ? claimData.academicId
+              : initialRole === 'admin'
+              ? 'ADM-001'
+              : initialRole === 'lecturer'
+              ? `FAC-${Math.floor(200 + Math.random() * 90)}`
+              : `STU-${Math.floor(2500 + Math.random() * 400)}`;
+          const creditsCompleted =
+            typeof claimData?.creditsCompleted === 'number'
+              ? claimData.creditsCompleted
+              : initialRole === 'student'
+              ? 0
+              : undefined;
+
+          const userDocPayload: Record<string, unknown> = {
+            uid,
+            email,
+            name: displayName,
+            role: initialRole,
+            department,
+            academicId,
+            updatedAt: serverTimestamp(),
+          };
+          if (linkedId) {
+            userDocPayload.linkedId = linkedId;
+            userDocPayload.claimKey = claimKey;
+          }
+          if (creditsCompleted !== undefined) {
+            userDocPayload.creditsCompleted = creditsCompleted;
+          }
+
+          await setDoc(userRef, userDocPayload);
+
+          const pubSnap = await getDoc(doc(db, 'users_public', uid));
+          if (!pubSnap.exists()) {
+            await setDoc(doc(db, 'users_public', uid), {
+              id: uid,
+              uid,
+              name: displayName,
+              role: initialRole,
+              department,
+              academicId,
+              creditsCompleted: creditsCompleted ?? 0,
+              bio: `ATHENA Academic ${initialRole}.`,
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          const privSnap = await getDoc(doc(db, 'users_private', uid));
+          if (!privSnap.exists()) {
+            await setDoc(doc(db, 'users_private', uid), {
+              id: uid,
+              ownerUid: uid,
+              email,
+              phone: '',
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          const canonicalId = linkedId || uid;
+          return {
+            role: initialRole,
+            linkedId,
+            userRecord: {
+              id: canonicalId,
+              uid,
+              linkedId: linkedId ?? undefined,
+              name: displayName,
+              email,
+              role: initialRole,
+              department,
+              academicId,
+              creditsCompleted,
+            },
+          };
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+        } finally {
+          if (ensureRoleInFlightRef.current?.uid === uid) {
+            ensureRoleInFlightRef.current = null;
+          }
+        }
+      })();
+
+      ensureRoleInFlightRef.current = { uid, promise: run };
+      return run;
     },
     []
   );
@@ -1578,7 +1659,19 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentUser, activeRoute]);
 
+  const toggleHaptics = useCallback(() => {
+    setHapticsEnabledState((prev) => {
+      const next = !prev;
+      setGlobalHapticsEnabled(next);
+      if (next) {
+        triggerHaptic('light');
+      }
+      return next;
+    });
+  }, []);
+
   const toggleDarkMode = useCallback((event?: React.MouseEvent<HTMLElement>) => {
+    triggerHaptic('light');
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -1693,7 +1786,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     async (email: string, password: string): Promise<ActionResult> => {
       const trimmed = email.trim();
       if (!trimmed || !password) {
-        return { ok: false, error: 'Institutional email and password are required.' };
+        triggerHaptic('error');
+        return { ok: false, error: 'Email and password are required.' };
+      }
+      if (!STANDARD_EMAIL_REGEX.test(trimmed)) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Please enter a valid email address.' };
       }
       try {
         const cred = await signInWithEmailAndPassword(auth, trimmed, password);
@@ -1702,14 +1800,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         setLinkedIdFromDb(linkedId);
         setCurrentUser(userRecord);
         setActiveRoute(getDefaultRouteForRole(role));
+        triggerHaptic('success');
         return { ok: true };
       } catch (error) {
+        triggerHaptic('error');
         return {
           ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Invalid institutional email or password.',
+          error: formatFirebaseAuthError(error, 'Invalid email or password.'),
         };
       }
     },
@@ -1721,22 +1818,26 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const trimmedEmail = input.email.trim().toLowerCase();
       const trimmedName = input.name.trim();
       if (trimmedName.length < 2) {
+        triggerHaptic('error');
         return { ok: false, error: 'Please enter your full name.' };
       }
+      if (!STANDARD_EMAIL_REGEX.test(trimmedEmail)) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Please enter a valid email address.' };
+      }
       if (input.password.length < 8) {
+        triggerHaptic('error');
         return { ok: false, error: 'Password must be at least 8 characters.' };
       }
-      const parsedRole = parseRoleFromEmail(trimmedEmail);
-      if (!parsedRole && trimmedEmail !== BOOTSTRAPPED_ADMIN_EMAIL) {
-        return {
-          ok: false,
-          error: 'Email must include @student or @lecturer (or match an admitted applicant email).',
-        };
-      }
 
+      pendingSignupMetaRef.current = { name: trimmedName, department: input.department };
       try {
         const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, input.password);
-        await firebaseUpdateProfile(cred.user, { displayName: trimmedName });
+        try {
+          await firebaseUpdateProfile(cred.user, { displayName: trimmedName });
+        } catch {
+          // Non-fatal profile display name update
+        }
         try {
           await sendEmailVerification(cred.user);
         } catch {
@@ -1750,15 +1851,19 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         setLinkedIdFromDb(linkedId);
         setCurrentUser(userRecord);
         setActiveRoute(getDefaultRouteForRole(role));
+        triggerHaptic('success');
         return {
           ok: true,
           message: 'Account provisioned. Check your inbox for verification if required.',
         };
       } catch (error) {
+        triggerHaptic('error');
         return {
           ok: false,
-          error: error instanceof Error ? error.message : 'Account registration failed.',
+          error: formatFirebaseAuthError(error, 'Account registration failed.'),
         };
+      } finally {
+        pendingSignupMetaRef.current = null;
       }
     },
     [ensureUserRoleDoc]
@@ -1767,15 +1872,22 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const resetPassword = useCallback(async (email: string): Promise<ActionResult> => {
     const trimmed = email.trim();
     if (!trimmed) {
-      return { ok: false, error: 'Enter your institutional email address first.' };
+      triggerHaptic('error');
+      return { ok: false, error: 'Enter your email address first.' };
+    }
+    if (!STANDARD_EMAIL_REGEX.test(trimmed)) {
+      triggerHaptic('error');
+      return { ok: false, error: 'Please enter a valid email address.' };
     }
     try {
       await sendPasswordResetEmail(auth, trimmed);
+      triggerHaptic('success');
       return { ok: true, message: `Password reset email sent to ${trimmed}.` };
     } catch (error) {
+      triggerHaptic('error');
       return {
         ok: false,
-        error: error instanceof Error ? error.message : 'Unable to send reset email.',
+        error: formatFirebaseAuthError(error, 'Unable to send reset email.'),
       };
     }
   }, []);
@@ -1788,12 +1900,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       setLinkedIdFromDb(linkedId);
       setCurrentUser(userRecord);
       setActiveRoute(getDefaultRouteForRole(role));
+      triggerHaptic('success');
       return { ok: true };
     } catch (error) {
+      triggerHaptic('error');
       return {
         ok: false,
-        error:
-          error instanceof Error ? error.message : 'Google Sign-In was cancelled or failed.',
+        error: formatFirebaseAuthError(error, 'Google Sign-In was cancelled or failed.'),
       };
     }
   }, [ensureUserRoleDoc]);
@@ -1801,6 +1914,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const enterSandbox = useCallback(
     (email: string): ActionResult => {
       if (firebaseUser) {
+        triggerHaptic('error');
         return {
           ok: false,
           error: 'Sandbox persona switching is disabled while signed in with Firebase Auth.',
@@ -1808,10 +1922,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       }
       const existing = users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
       if (!existing) {
+        triggerHaptic('error');
         return { ok: false, error: 'Sandbox demo account not found.' };
       }
       setCurrentUser(existing);
       setActiveRoute(getDefaultRouteForRole(existing.role));
+      triggerHaptic('medium');
       return { ok: true };
     },
     [firebaseUser, users]
@@ -1822,6 +1938,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       if (firebaseUser) return;
       const found = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
       if (found) {
+        triggerHaptic('medium');
         setCurrentUser(found);
         setActiveRoute(getDefaultRouteForRole(found.role));
       }
@@ -2026,6 +2143,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         'Locked to Registrar SIS',
         `Final term grades submitted by ${currentUser.name}`
       );
+      triggerHaptic('success');
       return { ok: true, message: `Final grades for ${course.code} submitted and locked to SIS.` };
     },
     [courses, enrollments, currentUser, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
@@ -2039,6 +2157,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     ): Promise<ActionResult> => {
       const sum = weights.midterm + weights.lab + weights.project + weights.final;
       if (sum !== 100) {
+        triggerHaptic('error');
         return { ok: false, error: `Assessment weights must sum to 100% (currently ${sum}%).` };
       }
       const prevCourses = courses;
@@ -2055,9 +2174,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           setCourses(prevCourses);
           surfaceFirestoreFailure(err, OperationType.UPDATE, `courses/${courseId}`, 'Could not save weights.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to update assessment weights.' };
         }
       }
+      triggerHaptic('success');
       return { ok: true, message: 'Assessment weighting updated.' };
     },
     [courses, firebaseUser, surfaceFirestoreFailure]
@@ -2086,6 +2207,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       }
 
       setCurrentRollCall((prev) => ({ ...prev, [key]: status }));
+      triggerHaptic('light');
       setEnrollments((prev) =>
         prev.map((enr) =>
           enr.id === enrollmentId
@@ -2128,11 +2250,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         (e) => e.courseId === courseId && e.status === 'enrolled'
       );
       if (roster.length === 0) {
+        triggerHaptic('error');
         return { ok: false, error: 'No active enrolled students in this section.' };
       }
       for (const e of roster) {
         markRollCall(courseId, e.id, 'present');
       }
+      triggerHaptic('success');
       return { ok: true, message: `Marked ${roster.length} students present.` };
     },
     [enrollments, markRollCall]
@@ -2221,11 +2345,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const checkInWithQr = useCallback(
     async (rawPayload: string): Promise<ActionResult> => {
       if (!currentUser || currentUser.role !== 'student') {
+        triggerHaptic('error');
         return { ok: false, error: 'Only student accounts can check into lectures.' };
       }
 
       const parsed = parseAttendanceQrPayload(rawPayload);
       if (!parsed) {
+        triggerHaptic('error');
         return { ok: false, error: 'Empty or unreadable QR code.' };
       }
 
@@ -2243,6 +2369,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           });
           if (!resp.ok) {
             const errJson = (await resp.json().catch(() => ({}))) as { reason?: string };
+            triggerHaptic('error');
             return {
               ok: false,
               error: errJson.reason ?? 'QR token verification failed or expired.',
@@ -2250,10 +2377,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           }
         } catch {
           if (parsed.expiresAt && Date.now() > parsed.expiresAt) {
+            triggerHaptic('error');
             return { ok: false, error: 'Attendance session QR code has expired.' };
           }
         }
       } else if (parsed.expiresAt && Date.now() > parsed.expiresAt) {
+        triggerHaptic('error');
         return { ok: false, error: 'Attendance session QR code has expired.' };
       }
 
@@ -2272,6 +2401,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       });
 
       if (!matchedCourse) {
+        triggerHaptic('error');
         return { ok: false, error: 'QR code does not match any active course in the catalog.' };
       }
 
@@ -2282,6 +2412,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           e.status === 'enrolled'
       );
       if (!target) {
+        triggerHaptic('error');
         return { ok: false, error: `You are not currently enrolled in ${matchedCourse.code}.` };
       }
 
@@ -2290,6 +2421,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const receiptId = sanitizeId(`rcp-${sessionId}-${currentUser.id}`);
 
       if (attendanceReceipts.some((r) => r.id === receiptId)) {
+        triggerHaptic('error');
         return {
           ok: false,
           error: `Already checked in for ${matchedCourse.code} · Session #${sessionNum}.`,
@@ -2299,6 +2431,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       const rollKey = `${matchedCourse.id}::${sessionNum}::${target.id}`;
       const prevStatus = currentRollCall[rollKey];
       if (prevStatus === 'present') {
+        triggerHaptic('error');
         return {
           ok: false,
           error: `Already checked in for ${matchedCourse.code} · Session #${sessionNum}.`,
@@ -2350,6 +2483,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
               setCurrentRollCall(prevRollCall);
               setAttendanceReceipts(prevReceipts);
               setEnrollments(prevEnrollments);
+              triggerHaptic('error');
               return { ok: false, error: 'This attendance session has been closed by the lecturer.' };
             }
             await setDoc(doc(db, 'attendance_receipts', receiptId), {
@@ -2390,10 +2524,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           setAttendanceReceipts(prevReceipts);
           setEnrollments(prevEnrollments);
           surfaceFirestoreFailure(err, OperationType.UPDATE, `enrollments/${target.id}`, 'QR check-in failed.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to persist QR check-in.' };
         }
       }
 
+      triggerHaptic('success');
       return {
         ok: true,
         message: `Checked in to ${matchedCourse.code} — ${matchedCourse.title} (Session #${sessionNum}).`,
@@ -2497,11 +2633,15 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     ): Promise<ActionResult> => {
       const trimmed = submissionText.trim();
       if (trimmed.length < 4) {
+        triggerHaptic('error');
         return { ok: false, error: 'Please include submission notes or a deliverable link.' };
       }
 
       const enr = enrollments.find((e) => e.id === enrollmentId);
-      if (!enr) return { ok: false, error: 'Enrollment record not found.' };
+      if (!enr) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Enrollment record not found.' };
+      }
       const course = courses.find((c) => c.id === enr.courseId);
       const deadline = course?.deadlines.find((d) => d.id === deadlineId);
       const existingSub = submissions.find(
@@ -2509,11 +2649,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       );
 
       if (existingSub?.status === 'Reviewed') {
+        triggerHaptic('error');
         return { ok: false, error: 'Reviewed submissions are locked for grading.' };
       }
       const nextAttempts = (existingSub?.attemptCount ?? 0) + 1;
       const maxAttempts = deadline?.maxAttempts ?? 3;
       if (nextAttempts > maxAttempts) {
+        triggerHaptic('error');
         return {
           ok: false,
           error: `Maximum submission attempts (${maxAttempts}) reached for this deliverable.`,
@@ -2574,10 +2716,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           setSubmissions(prevSubs);
           surfaceFirestoreFailure(err, OperationType.WRITE, `submissions/${subId}`, 'Submission failed.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to submit deliverable.' };
         }
       }
 
+      triggerHaptic('success');
       return {
         ok: true,
         message: isLate
@@ -2925,10 +3069,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           setEnrollments(prevEnrollments);
           surfaceFirestoreFailure(err, OperationType.CREATE, `enrollments/${newId}`, 'Enrollment failed.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to save enrollment.' };
         }
       }
 
+      triggerHaptic('success');
       return {
         ok: true,
         message: isFull
@@ -2985,10 +3131,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           setEnrollments(prevEnrollments);
           surfaceFirestoreFailure(err, OperationType.UPDATE, `enrollments/${enrollmentId}`, 'Drop failed.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to update enrollment status.' };
         }
       }
 
+      triggerHaptic('heavy');
       return {
         ok: true,
         message: course
@@ -3149,11 +3297,13 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const postAnnouncement = useCallback(
     async (input: PostAnnouncementInput): Promise<ActionResult> => {
       if (!currentUser || currentUser.role === 'student') {
+        triggerHaptic('error');
         return { ok: false, error: 'Only faculty or administrators can post announcements.' };
       }
       const title = input.title.trim();
       const body = input.body.trim();
       if (title.length < 2 || body.length < 2) {
+        triggerHaptic('error');
         return { ok: false, error: 'Title and message body are required.' };
       }
 
@@ -3197,10 +3347,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           setAnnouncements(prevAnn);
           surfaceFirestoreFailure(err, OperationType.CREATE, `announcements/${id}`, 'Failed to publish notice.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to publish announcement.' };
         }
       }
 
+      triggerHaptic('success');
       return { ok: true, message: 'Announcement published.' };
     },
     [currentUser, announcements, firebaseUser, surfaceFirestoreFailure]
@@ -3229,9 +3381,15 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
   const updateProfile = useCallback(
     async (input: UpdateProfileInput): Promise<ActionResult> => {
-      if (!currentUser) return { ok: false, error: 'No active user session.' };
+      if (!currentUser) {
+        triggerHaptic('error');
+        return { ok: false, error: 'No active user session.' };
+      }
       const name = input.name.trim();
-      if (!name) return { ok: false, error: 'Display name cannot be empty.' };
+      if (!name) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Display name cannot be empty.' };
+      }
 
       const prevUser = currentUser;
       const updated: User = {
@@ -3280,10 +3438,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           setCurrentUser(prevUser);
           surfaceFirestoreFailure(err, OperationType.UPDATE, `users/${authUid}`, 'Failed to save profile.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to save profile.' };
         }
       }
 
+      triggerHaptic('success');
       return { ok: true, message: 'Profile changes saved.' };
     },
     [currentUser, firebaseUser, surfaceFirestoreFailure]
@@ -3291,11 +3451,16 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
   const updateUserPassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<ActionResult> => {
-      if (!currentUser) return { ok: false, error: 'No active user session.' };
+      if (!currentUser) {
+        triggerHaptic('error');
+        return { ok: false, error: 'No active user session.' };
+      }
       if (!currentPassword.trim()) {
+        triggerHaptic('error');
         return { ok: false, error: 'Please enter your current password.' };
       }
       if (newPassword.trim().length < 8) {
+        triggerHaptic('error');
         return { ok: false, error: 'New password must be at least 8 characters.' };
       }
 
@@ -3311,6 +3476,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             await reauthenticateWithCredential(auth.currentUser, cred);
             await firebaseUpdatePassword(auth.currentUser, newPassword);
           } catch (error) {
+            triggerHaptic('error');
             return {
               ok: false,
               error:
@@ -3339,6 +3505,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       setCurrentUser(updated);
       setUsers((prev) => prev.map((u) => (u.id === currentUser.id ? updated : u)));
 
+      triggerHaptic('success');
       return { ok: true, message: 'Security credentials updated.' };
     },
     [currentUser, firebaseUser]
@@ -3603,9 +3770,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           setInvoices(prevInvoices);
           surfaceFirestoreFailure(err, OperationType.UPDATE, `financial_invoices/${invoiceId}`, 'Payment update failed.');
+          triggerHaptic('error');
           return { ok: false, error: 'Failed to record payment.' };
         }
       }
+      triggerHaptic('success');
       return { ok: true, message: `Payment recorded. Receipt ${receiptNumber}.` };
     },
     [invoices, firebaseUser, surfaceFirestoreFailure]
@@ -3657,6 +3826,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         'Active Hold',
         newHold.reason
       );
+      triggerHaptic('heavy');
       return { ok: true, message: `Placed ${newHold.type} hold on ${student.name}.` };
     },
     [currentUser, users, holds, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
@@ -3799,6 +3969,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         `Avg ${nextAvg} (${nextLetter})`,
         reason.trim()
       );
+      triggerHaptic('success');
       return { ok: true, message: `Official grade override recorded (${nextAvg}% · ${nextLetter}).` };
     },
     [currentUser, enrollments, courses, users, firebaseUser, surfaceFirestoreFailure, appendAuditEntry]
@@ -3951,6 +4122,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         isLoadingData,
         activeRoute,
         darkMode,
+        hapticsEnabled,
         lastErrorBanner,
         clearErrorBanner,
         pendingGradebookTarget,
@@ -3983,6 +4155,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         logout,
         navigate,
         toggleDarkMode,
+        toggleHaptics,
         createTerm,
         updateTerm,
         updateEnrollmentScore,

@@ -4,12 +4,14 @@ import { AlertCircle, Bell, Cloud, User as UserIcon, X } from 'lucide-react';
 import { AnnouncementsDrawer } from './components/AnnouncementsDrawer';
 import { AthenaMark } from './components/AthenaMark';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { GlobalSearchBar } from './components/GlobalSearchBar';
 import { LoginView } from './components/LoginView';
 import { MorphingDock } from './components/MorphingDock';
 import { ProfileModal } from './components/ProfileModal';
 import { SWISS_TAP_TRANSITION, SWISS_TAP_WHILE_TAP } from './components/SwissMotion';
 import { ThemeToggleIcon } from './components/ThemeToggleIcon';
 import { AcademicProvider, useAcademic } from './context/AcademicContext';
+import { triggerHaptic } from './utils/haptics';
 import { AdminAdmissions } from './pages/admin/AdminAdmissions';
 import { AdminAnalytics } from './pages/admin/AdminAnalytics';
 import { AdminCourses } from './pages/admin/AdminCourses';
@@ -182,8 +184,8 @@ function AcademicShell() {
             className="min-h-screen safe-main-padding"
           >
             {/* Minimalist Monochrome Swiss Top Bar */}
-            <header className="mx-auto flex max-w-[1200px] items-center justify-between gap-4 border-b border-[#E5E5E5] py-4 dark:border-[#262626] print:hidden">
-              <div className="flex min-w-0 items-center gap-2 text-xs text-[#737373] dark:text-[#A3A3A3]">
+            <header className="relative mx-auto flex max-w-[1200px] items-center justify-between gap-2.5 border-b border-[#E5E5E5] py-4 md:gap-4 dark:border-[#262626] print:hidden">
+              <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-[#737373] md:max-w-[260px] md:flex-initial lg:max-w-[320px] dark:text-[#A3A3A3]">
                 <div className="flex shrink-0 items-center gap-2">
                   <AthenaMark size="sm" />
                   <span className="font-display font-semibold tracking-[0.14em] text-[#0A0A0A] whitespace-nowrap dark:text-[#FAFAFA]">
@@ -195,6 +197,17 @@ function AcademicShell() {
                   {ROUTE_LABELS[getSafeRouteForRole(activeRoute, currentUser.role)] ?? 'Portal'}
                 </span>
               </div>
+
+              <GlobalSearchBar
+                onOpenAlerts={() => {
+                  triggerHaptic('heavy');
+                  setAnnouncementsOpen(true);
+                }}
+                onOpenProfile={() => {
+                  triggerHaptic('heavy');
+                  setProfileOpen(true);
+                }}
+              />
 
               <div className="flex shrink-0 items-center gap-2">
                 <motion.button
@@ -213,7 +226,10 @@ function AcademicShell() {
                   type="button"
                   whileTap={SWISS_TAP_WHILE_TAP}
                   transition={SWISS_TAP_TRANSITION}
-                  onClick={() => setAnnouncementsOpen(true)}
+                  onClick={() => {
+                    triggerHaptic('heavy');
+                    setAnnouncementsOpen(true);
+                  }}
                   aria-label="Open announcements and alerts"
                   className="relative inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-xs font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
                 >
@@ -230,7 +246,10 @@ function AcademicShell() {
                   type="button"
                   whileTap={SWISS_TAP_WHILE_TAP}
                   transition={SWISS_TAP_TRANSITION}
-                  onClick={() => setProfileOpen(true)}
+                  onClick={() => {
+                    triggerHaptic('heavy');
+                    setProfileOpen(true);
+                  }}
                   aria-label="Open profile and account settings"
                   className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 text-xs font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
                 >

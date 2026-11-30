@@ -23,8 +23,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
+    function isEmailVerified() {
       return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerified() {
+      return isSignedIn();
     }
 
     function isValidId(id) {
@@ -32,11 +36,11 @@ service cloud.firestore {
     }
 
     function isOwner(userId) {
-      return isVerified() && request.auth.uid == userId;
+      return isSignedIn() && request.auth.uid == userId;
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'edo.niyakha@gmail.com';
+      return isEmailVerified() && request.auth.token.email == 'edo.niyakha@gmail.com';
     }
 
     function userDocExists() {
@@ -57,16 +61,16 @@ service cloud.firestore {
 
     function isAdmin() {
       return isBootstrappedAdmin()
-        || (isVerified() && getRole() == 'admin')
-        || (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+        || (isSignedIn() && getRole() == 'admin')
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
     function isLecturer() {
-      return isVerified() && getRole() == 'lecturer';
+      return isSignedIn() && getRole() == 'lecturer';
     }
 
     function isStudent() {
-      return isVerified() && getRole() == 'student';
+      return isSignedIn() && getRole() == 'student';
     }
 
     function matchesStudentIdentity(studentUidVal, studentIdVal) {
@@ -80,13 +84,14 @@ service cloud.firestore {
     }
 
     function isAllowedInitialRole(email, role) {
-      return (email == 'edo.niyakha@gmail.com' && role == 'admin')
-        || (email.matches('.*@lecturer.*') && role == 'lecturer')
+      return (isEmailVerified() && email == 'edo.niyakha@gmail.com' && role == 'admin')
+        || (isEmailVerified() && email.matches('.*@lecturer.*') && role == 'lecturer')
         || (role == 'student');
     }
 
     function matchesPendingClaim(data) {
-      return ('claimKey' in data)
+      return isEmailVerified()
+        && ('claimKey' in data)
         && isValidId(data.claimKey)
         && exists(/databases/$(database)/documents/pending_claims/$(data.claimKey))
         && request.auth.token.email is string
@@ -511,8 +516,8 @@ service cloud.firestore {
     }
 
     match /pending_claims/{claimId} {
-      allow get: if isValidId(claimId) && (isAdmin() || (isVerified() && existing().email == request.auth.token.email));
-      allow list: if isAdmin() || (isVerified() && existing().email == request.auth.token.email);
+      allow get: if isValidId(claimId) && (isAdmin() || (isEmailVerified() && existing().email == request.auth.token.email));
+      allow list: if isAdmin() || (isEmailVerified() && existing().email == request.auth.token.email);
       allow create, update, delete: if isValidId(claimId) && isAdmin() && (request.method == 'delete' || (isValidPendingClaim(incoming()) && incoming().updatedAt == request.time));
     }
 

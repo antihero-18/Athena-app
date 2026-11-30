@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Bell, CheckCheck, Plus, Send, X } from 'lucide-react';
 import { useAcademic } from '../context/AcademicContext';
 import { AnnouncementPriority, AnnouncementScope, Department } from '../types/academic';
+import { triggerHaptic } from '../utils/haptics';
 import { SWISS_EASE } from '../utils/metrics';
 import {
   SWISS_TAP_TRANSITION,
@@ -121,6 +122,7 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
   const canPublish = currentUser?.role === 'admin' || currentUser?.role === 'lecturer';
 
   const handleOpenComposer = () => {
+    triggerHaptic('heavy');
     if (currentUser?.role === 'lecturer') {
       setScope('course');
       setTargetId(lecturerCourses[0]?.id ?? '');
@@ -220,7 +222,10 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                     type="button"
                     whileTap={SWISS_TAP_WHILE_TAP}
                     transition={SWISS_TAP_TRANSITION}
-                    onClick={() => setFilter(tab)}
+                    onClick={() => {
+                      triggerHaptic('light');
+                      setFilter(tab);
+                    }}
                     className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
                       filter === tab
                         ? 'bg-[#0A0A0A] text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]'
@@ -411,7 +416,10 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
                             type="button"
                             whileTap={SWISS_TAP_WHILE_TAP}
                             transition={SWISS_TAP_TRANSITION}
-                            onClick={() => void markAnnouncementRead(item.id)}
+                            onClick={() => {
+                              triggerHaptic('light');
+                              void markAnnouncementRead(item.id);
+                            }}
                             title="Mark as read"
                             className="inline-flex h-8 min-w-[64px] items-center justify-center gap-1 rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-[11px] font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA] dark:hover:border-[#FAFAFA]"
                           >

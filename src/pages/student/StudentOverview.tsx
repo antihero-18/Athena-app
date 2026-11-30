@@ -17,6 +17,7 @@ import { ModalDialog } from '../../components/ModalDialog';
 import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/SwissMotion';
 import { TranscriptModal } from '../../components/TranscriptModal';
 import { useAcademic } from '../../context/AcademicContext';
+import { triggerHaptic } from '../../utils/haptics';
 import { RubricCriterion, SubmissionStatus } from '../../types/academic';
 import {
   computeCourseAverage,
@@ -232,6 +233,7 @@ export function StudentOverview() {
   }, [activeHolds, activeEnrollments, deadlinesList, thresholds.passAttendance, navigate]);
 
   const openDeliverable = (dl: ActiveDeliverableModal) => {
+    triggerHaptic('heavy');
     setDeliverableModal(dl);
     setDraftSubmission(dl.submissionText);
     setDraftAttachmentUrl(dl.attachmentUrl);

@@ -365,19 +365,27 @@ export function GradeTrendTracker({
 
     const animKey = `${selectedCourseId}:${activeSeries.map((p) => p.score).join(',')}`;
     const pathNode = mainPath.node();
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (pathNode && lastAnimatedKeyRef.current !== animKey) {
       lastAnimatedKeyRef.current = animKey;
-      const totalLength = pathNode.getTotalLength();
-      mainPath
-        .attr('stroke-dasharray', `${totalLength} ${totalLength}`)
-        .attr('stroke-dashoffset', totalLength)
-        .transition()
-        .duration(480)
-        .ease(d3.easeCubicInOut)
-        .attr('stroke-dashoffset', 0)
-        .on('end', () => {
-          mainPath.attr('stroke-dasharray', null);
-        });
+      const totalLength =
+        typeof pathNode.getTotalLength === 'function' ? pathNode.getTotalLength() : 0;
+      if (!prefersReducedMotion && totalLength > 0 && typeof pathNode.animate === 'function') {
+        mainPath
+          .attr('stroke-dasharray', `${totalLength} ${totalLength}`)
+          .attr('stroke-dashoffset', totalLength);
+        const anim = pathNode.animate(
+          [{ strokeDashoffset: totalLength }, { strokeDashoffset: 0 }],
+          { duration: 480, easing: 'cubic-bezier(0.65, 0, 0.35, 1)', fill: 'forwards' }
+        );
+        anim.onfinish = () => {
+          if (pathNode.isConnected) {
+            mainPath.attr('stroke-dasharray', null).attr('stroke-dashoffset', null);
+          }
+        };
+      }
     }
 
     // Interactive crosshair when hovering/scrubbing

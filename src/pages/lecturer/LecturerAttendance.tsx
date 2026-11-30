@@ -5,6 +5,7 @@ import QRCode from 'qrcode';
 import { ModalDialog } from '../../components/ModalDialog';
 import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/SwissMotion';
 import { RollCallStatus, useAcademic } from '../../context/AcademicContext';
+import { triggerHaptic } from '../../utils/haptics';
 import {
   getAttendancePercentage,
   getMetricTextClass,
@@ -179,12 +180,14 @@ export function LecturerAttendance() {
 
   const handleStartNewSession = async () => {
     if (!activeCourse) return;
+    triggerHaptic('medium');
     const { session, encodedQr } = await startNewSession(activeCourse.id);
     setSignedQrByCourse((prev) => ({
       ...prev,
       [activeCourse.id]: { payload: encodedQr, expiresAt: session.expiresAt },
     }));
     setQrOpen(true);
+    triggerHaptic('success');
     setBanner({
       type: 'ok',
       text: `Started Session #${session.sessionNumber} with a 3-minute rotating QR check-in code.`,
@@ -232,7 +235,10 @@ export function LecturerAttendance() {
                     type="button"
                     whileTap={{ scale: 0.98 }}
                     transition={SWISS_TAP_TRANSITION}
-                    onClick={() => setSelectedCourseId(c.id)}
+                    onClick={() => {
+                      triggerHaptic('light');
+                      setSelectedCourseId(c.id);
+                    }}
                     className={`min-h-[32px] rounded-md px-3 py-1.5 font-mono-tabular text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-[#0A0A0A] text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]'
@@ -262,7 +268,10 @@ export function LecturerAttendance() {
                   type="button"
                   whileTap={{ scale: 0.98 }}
                   transition={SWISS_TAP_TRANSITION}
-                  onClick={() => setQrOpen(true)}
+                  onClick={() => {
+                    triggerHaptic('heavy');
+                    setQrOpen(true);
+                  }}
                   className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3.5 text-xs font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
                 >
                   <QrCode className="h-3.5 w-3.5" />

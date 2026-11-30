@@ -86,6 +86,7 @@ export interface PersistedLocalState {
   readIds: string[];
   thresholds: ThresholdConfig;
   darkMode: boolean;
+  hapticsEnabled?: boolean;
 }
 
 export function loadLocalState(): Partial<PersistedLocalState> | null {

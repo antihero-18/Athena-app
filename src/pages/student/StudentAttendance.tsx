@@ -13,6 +13,7 @@ import {
 import { ModalDialog } from '../../components/ModalDialog';
 import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/SwissMotion';
 import { useAcademic } from '../../context/AcademicContext';
+import { triggerHaptic } from '../../utils/haptics';
 import {
   getAttendancePercentage,
   getMetricBadgeBgClass,
@@ -268,6 +269,7 @@ export function StudentAttendance() {
             transition={SWISS_TAP_TRANSITION}
             disabled={records.length === 0}
             onClick={() => {
+              triggerHaptic('heavy');
               setExcEnrId(records[0]?.enrollment.id ?? '');
               setExcusedOpen(true);
             }}
@@ -282,6 +284,7 @@ export function StudentAttendance() {
             whileTap={{ scale: 0.98 }}
             transition={SWISS_TAP_TRANSITION}
             onClick={() => {
+              triggerHaptic('heavy');
               setPageBanner(null);
               setScannerOpen(true);
             }}

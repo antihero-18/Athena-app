@@ -6,6 +6,7 @@ import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/Swi
 import { useAcademic } from '../../context/AcademicContext';
 import { AssessmentScores, AssessmentWeights } from '../../types/academic';
 import { exportCourseGradebookCsv } from '../../utils/exports';
+import { triggerHaptic } from '../../utils/haptics';
 import {
   computeCourseAverage,
   DEFAULT_ASSESSMENT_WEIGHTS,
@@ -151,6 +152,7 @@ export function LecturerGradebook() {
 
   const handleExportCsv = () => {
     if (!activeCourse) return;
+    triggerHaptic('medium');
     exportCourseGradebookCsv(
       activeCourse,
       rows.map((r) => ({
@@ -195,6 +197,7 @@ export function LecturerGradebook() {
                     whileTap={{ scale: 0.98 }}
                     transition={SWISS_TAP_TRANSITION}
                     onClick={() => {
+                      triggerHaptic('light');
                       setSelectedCourseId(c.id);
                       setEditingCell(null);
                       setHighlightedStudentId(null);
@@ -217,7 +220,10 @@ export function LecturerGradebook() {
                   type="button"
                   whileTap={{ scale: 0.98 }}
                   transition={SWISS_TAP_TRANSITION}
-                  onClick={() => setWeightsOpen((v) => !v)}
+                  onClick={() => {
+                    triggerHaptic('heavy');
+                    setWeightsOpen((v) => !v);
+                  }}
                   disabled={Boolean(activeCourse.gradesLocked)}
                   className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3.5 text-xs font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] disabled:opacity-50 dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
                 >
@@ -246,7 +252,10 @@ export function LecturerGradebook() {
                     type="button"
                     whileTap={{ scale: 0.98 }}
                     transition={SWISS_TAP_TRANSITION}
-                    onClick={() => setLockConfirmOpen(true)}
+                    onClick={() => {
+                      triggerHaptic('heavy');
+                      setLockConfirmOpen(true);
+                    }}
                     className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
                   >
                     <Lock className="h-3.5 w-3.5" />
