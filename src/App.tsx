@@ -37,10 +37,6 @@ const SHELL_EXIT_TRANSITION = { duration: 0.25, ease: SWISS_EASE } as const;
 const CONTENT_INITIAL = { opacity: 0 } as const;
 const CONTENT_ANIMATE = { opacity: 1 } as const;
 const CONTENT_TRANSITION = { duration: 0.32, ease: SWISS_EASE } as const;
-const ROUTE_INITIAL = { opacity: 0, y: 8 } as const;
-const ROUTE_ANIMATE = { opacity: 1, y: 0 } as const;
-const ROUTE_EXIT = { opacity: 0, y: -6 } as const;
-const ROUTE_TRANSITION = { duration: 0.18, ease: SWISS_EASE } as const;
 
 const ROUTE_LABELS: Record<string, string> = {
   '/student/overview': 'Student / Overview',
@@ -287,19 +283,11 @@ function AcademicShell() {
               </div>
             )}
 
-            {/* Main Dashboard Content Outlet with Page Transition Physics */}
+            {/* Main Dashboard Content Outlet */}
             <main id="main-content" tabIndex={-1} className="mx-auto max-w-[1200px] py-8 pb-24 focus:outline-none">
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={getSafeRouteForRole(activeRoute, currentUser.role)}
-                  initial={ROUTE_INITIAL}
-                  animate={ROUTE_ANIMATE}
-                  exit={ROUTE_EXIT}
-                  transition={ROUTE_TRANSITION}
-                >
-                  {renderRouteView(activeRoute, currentUser.role)}
-                </motion.div>
-              </AnimatePresence>
+              <div key={getSafeRouteForRole(activeRoute, currentUser.role)}>
+                {renderRouteView(activeRoute, currentUser.role)}
+              </div>
             </main>
           </motion.div>
 

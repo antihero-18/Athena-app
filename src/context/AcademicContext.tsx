@@ -1941,39 +1941,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       : getDefaultRouteForRole(user.role);
 
     if (targetRoute === activeRouteRef.current) return;
-
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-    interface RouteViewTransition {
-      finished: Promise<void>;
-    }
-    const docObj = document as Document & {
-      startViewTransition?: (callback: () => void) => RouteViewTransition;
-    };
-
-    if (typeof docObj.startViewTransition !== 'function' || prefersReducedMotion) {
-      setActiveRoute(targetRoute);
-      return;
-    }
-
-    document.documentElement.dataset.viewTransition = 'route';
-    try {
-      const transition = docObj.startViewTransition(() => {
-        flushSync(() => {
-          setActiveRoute(targetRoute);
-        });
-      });
-      void transition.finished.finally(() => {
-        if (document.documentElement.dataset.viewTransition === 'route') {
-          delete document.documentElement.dataset.viewTransition;
-        }
-      });
-    } catch {
-      delete document.documentElement.dataset.viewTransition;
-      setActiveRoute(targetRoute);
-    }
+    setActiveRoute(targetRoute);
   }, []);
 
   const openGradebookFor = useCallback(
