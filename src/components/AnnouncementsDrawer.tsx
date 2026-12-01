@@ -165,7 +165,7 @@ export function AnnouncementsDrawer({ open, onClose }: AnnouncementsDrawerProps)
           animate={OVERLAY_ANIMATE}
           exit={OVERLAY_EXIT}
           transition={OVERLAY_TRANSITION}
-          className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-sm"
+          className="fixed inset-0 z-[60] flex justify-end bg-black/40 backdrop-blur-sm"
           onClick={onClose}
         >
           <motion.aside

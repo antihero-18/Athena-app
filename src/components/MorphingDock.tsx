@@ -109,7 +109,7 @@ const MorphingDockContent = memo(function MorphingDockContent({
   if (!activeItem) return null;
 
   return (
-    <div className="pointer-events-none fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] inset-x-0 z-50 flex justify-center px-4 print:hidden">
+    <div className="pointer-events-none fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] inset-x-0 z-40 flex justify-center px-4 print:hidden">
       <nav
         aria-label="Primary Navigation"
         onKeyDown={handleDockKeyDown}

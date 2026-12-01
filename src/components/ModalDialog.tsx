@@ -50,6 +50,9 @@ export function ModalDialog({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const prefersReducedMotion = useStableReducedMotion();
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
@@ -57,6 +60,7 @@ export function ModalDialog({
     const focusTimer = window.setTimeout(() => {
       const container = dialogRef.current;
       if (!container) return;
+      if (container.contains(document.activeElement)) return;
       const focusables = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
       if (focusables.length > 0) {
         focusables[0].focus();
@@ -68,7 +72,7 @@ export function ModalDialog({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
@@ -98,7 +102,7 @@ export function ModalDialog({
         previousFocusRef.current.focus();
       }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   return (
     <AnimatePresence>
@@ -108,7 +112,7 @@ export function ModalDialog({
           animate={BACKDROP_ANIMATE}
           exit={BACKDROP_EXIT}
           transition={prefersReducedMotion ? BACKDROP_REDUCED_TRANSITION : BACKDROP_TRANSITION}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm print:bg-white print:p-0"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-3 sm:p-4 print:bg-white print:p-0"
           onClick={onClose}
         >
           <motion.div
@@ -122,7 +126,7 @@ export function ModalDialog({
             exit={prefersReducedMotion ? DIALOG_REDUCED_EXIT : DIALOG_EXIT}
             transition={prefersReducedMotion ? DIALOG_REDUCED_TRANSITION : SWISS_SPRING}
             onClick={(e) => e.stopPropagation()}
-            className={`max-h-[90vh] w-full ${maxWidthClass} overflow-y-auto rounded-lg border border-[#E5E5E5] bg-white p-6 shadow-2xl focus:outline-none dark:border-[#262626] dark:bg-[#141414] print:max-h-none print:border-0 print:shadow-none`}
+            className={`max-h-[calc(100dvh-1.5rem)] w-full ${maxWidthClass} overflow-y-auto overscroll-contain rounded-lg border border-[#E5E5E5] bg-white p-4 shadow-2xl focus:outline-none sm:max-h-[90dvh] sm:p-6 dark:border-[#262626] dark:bg-[#141414] print:max-h-none print:border-0 print:shadow-none`}
           >
             <div className="flex items-start justify-between gap-3 border-b border-[#E5E5E5] pb-4 dark:border-[#262626] print:hidden">
               <div className="min-w-0">
