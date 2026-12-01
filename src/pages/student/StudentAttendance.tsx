@@ -5,7 +5,9 @@ import {
   AlertTriangle,
   Camera,
   CheckCircle2,
+  Clock,
   FilePlus2,
+  MapPin,
   QrCode,
   RefreshCw,
   X,
@@ -23,6 +25,7 @@ import {
 } from '../../utils/metrics';
 
 type CameraState = 'idle' | 'initializing' | 'scanning' | 'error';
+type FeedbackTone = 'ok' | 'late' | 'error';
 
 export function StudentAttendance() {
   const {
@@ -30,6 +33,8 @@ export function StudentAttendance() {
     courses,
     enrollments,
     excusedRequests,
+    liveSessions,
+    sessionCheckIns,
     users,
     thresholds,
     checkInWithQr,
@@ -40,12 +45,13 @@ export function StudentAttendance() {
   const [cameraState, setCameraState] = useState<CameraState>('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [manualCode, setManualCode] = useState('');
+  const [verifyingCheckIn, setVerifyingCheckIn] = useState(false);
   const [scanFeedback, setScanFeedback] = useState<{
-    type: 'ok' | 'error';
+    type: FeedbackTone;
     text: string;
   } | null>(null);
   const [pageBanner, setPageBanner] = useState<{
-    type: 'ok' | 'error';
+    type: FeedbackTone;
     text: string;
   } | null>(null);
   const [warningDismissed, setWarningDismissed] = useState(false);
@@ -73,10 +79,37 @@ export function StudentAttendance() {
         const lecturer = users.find((u) => u.id === course?.lecturerId);
         const pct = getAttendancePercentage(e.sessionsAttended, e.totalSessions);
         const tier = getMetricTier(pct, 'attendance', thresholds);
-        return { enrollment: e, course, lecturer, pct, tier };
+        const activeSession =
+          liveSessions.find((s) => s.courseId === e.courseId && s.isActive) ?? null;
+        const checkedInRecord = activeSession
+          ? sessionCheckIns.find(
+              (r) =>
+                r.sessionId === activeSession.id &&
+                (r.enrollmentId === e.id || r.studentId === currentUser.id)
+            ) ?? null
+          : null;
+        return {
+          enrollment: e,
+          course,
+          lecturer,
+          pct,
+          tier,
+          activeSession,
+          checkedInRecord,
+        };
       })
       .filter((r) => r.course !== undefined);
-  }, [currentUser, enrollments, courses, users, thresholds]);
+  }, [currentUser, enrollments, courses, users, thresholds, liveSessions, sessionCheckIns]);
+
+  const activeEnrolledSessions = useMemo(
+    () => records.map((r) => r.activeSession).filter((s): s is NonNullable<typeof s> => s !== null),
+    [records]
+  );
+
+  const hasLocationLockedSession = useMemo(
+    () => activeEnrolledSessions.some((s) => s.requireCampusLocation),
+    [activeEnrolledSessions]
+  );
 
   const myExcusedRequests = useMemo(
     () => (currentUser ? excusedRequests.filter((r) => r.studentId === currentUser.id) : []),
@@ -111,14 +144,17 @@ export function StudentAttendance() {
     async (raw: string) => {
       if (processingRef.current) return;
       processingRef.current = true;
+      setVerifyingCheckIn(true);
       const res = await checkInWithQr(raw);
+      setVerifyingCheckIn(false);
+
       if (res.ok) {
         stopCamera();
         setScannerOpen(false);
         setManualCode('');
         setScanFeedback(null);
         setPageBanner({
-          type: 'ok',
+          type: res.status === 'late' ? 'late' : 'ok',
           text: res.message ?? 'Lecture check-in recorded.',
         });
       } else {
@@ -147,7 +183,7 @@ export function StudentAttendance() {
     ) {
       setCameraState('error');
       setCameraError(
-        'Camera capture is unavailable in this browser context. Use manual session code check-in below.'
+        'Camera capture is unavailable in this browser context. Enter the 6-digit rolling code below.'
       );
       return;
     }
@@ -203,8 +239,8 @@ export function StudentAttendance() {
       setCameraState('error');
       const msg =
         err instanceof Error && err.name === 'NotAllowedError'
-          ? 'Camera permission denied. Allow camera access or enter the lecture code below.'
-          : 'Unable to access device camera. Use the manual session code check-in below.';
+          ? 'Camera permission denied. Allow camera access or enter the 6-digit rolling code below.'
+          : 'Unable to access device camera. Enter the 6-digit rolling code below.';
       setCameraError(msg);
     }
   }, [handleDecodedPayload, stopCamera]);
@@ -215,6 +251,7 @@ export function StudentAttendance() {
     } else {
       stopCamera();
       setCameraState('idle');
+      setVerifyingCheckIn(false);
     }
     return () => {
       stopCamera();
@@ -223,7 +260,7 @@ export function StudentAttendance() {
 
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualCode.trim()) return;
+    if (!manualCode.trim() || verifyingCheckIn) return;
     processingRef.current = false;
     await handleDecodedPayload(manualCode);
   };
@@ -347,11 +384,19 @@ export function StudentAttendance() {
           className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 text-xs font-medium ${
             pageBanner.type === 'ok'
               ? 'border-[#16A34A]/30 bg-[#16A34A]/5 text-[#16A34A] dark:border-[#3B6824]/40 dark:bg-[#254117]/20 dark:text-[#3B6824]'
+              : pageBanner.type === 'late'
+              ? 'border-[#737373]/40 bg-[#737373]/10 text-[#737373] dark:text-[#A3A3A3]'
               : 'border-[#DC2626]/30 bg-[#DC2626]/5 text-[#DC2626]'
           }`}
         >
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {pageBanner.type === 'ok' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            ) : pageBanner.type === 'late' ? (
+              <Clock className="h-4 w-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+            )}
             <span>{pageBanner.text}</span>
           </div>
           <button
@@ -372,7 +417,7 @@ export function StudentAttendance() {
             No active enrolled courses found.
           </SwissItem>
         ) : (
-          records.map(({ enrollment, course, lecturer, pct, tier }) => {
+          records.map(({ enrollment, course, lecturer, pct, tier, activeSession, checkedInRecord }) => {
             const barTipColor =
               tier === 'good'
                 ? 'bg-[#16A34A] dark:bg-[#254117]'
@@ -387,12 +432,42 @@ export function StudentAttendance() {
               >
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div>
-                    <div className="flex items-center gap-2 text-xs text-[#737373] dark:text-[#A3A3A3]">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#737373] dark:text-[#A3A3A3]">
                       <span className="font-mono-tabular font-medium text-[#0A0A0A] dark:text-[#FAFAFA]">
                         {course!.code}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{lecturer?.name}</span>
+                      {activeSession && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          {checkedInRecord ? (
+                            <span
+                              className={`font-mono-tabular font-semibold ${
+                                checkedInRecord.status === 'present'
+                                  ? 'text-[#16A34A] dark:text-[#3B6824]'
+                                  : checkedInRecord.status === 'late' ||
+                                    checkedInRecord.status === 'excused'
+                                  ? 'text-[#737373]'
+                                  : 'text-[#DC2626]'
+                              }`}
+                            >
+                              Session #{activeSession.sessionNumber}:{' '}
+                              {checkedInRecord.status === 'present'
+                                ? 'Present'
+                                : checkedInRecord.status === 'late'
+                                ? 'Late'
+                                : checkedInRecord.status === 'excused'
+                                ? 'Excused'
+                                : 'Absent'}
+                            </span>
+                          ) : (
+                            <span className="font-mono-tabular font-semibold text-[#16A34A] dark:text-[#3B6824]">
+                              Session #{activeSession.sessionNumber} Live
+                            </span>
+                          )}
+                        </>
+                      )}
                     </div>
                     <h2 className="mt-1 font-display text-lg font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
                       {course!.title}
@@ -490,7 +565,7 @@ export function StudentAttendance() {
         open={scannerOpen}
         onClose={() => setScannerOpen(false)}
         title="Lecture QR Check-In"
-        subtitle="Point your camera at the lecturer's signed session QR code"
+        subtitle="Scan the live 15s rotating QR screen or enter the 6-digit rolling code"
         maxWidthClass="max-w-md"
       >
         <div>
@@ -514,7 +589,7 @@ export function StudentAttendance() {
                   <span className="absolute bottom-0 left-0 h-5 w-5 border-b-2 border-l-2 border-white" />
                   <span className="absolute bottom-0 right-0 h-5 w-5 border-b-2 border-r-2 border-white" />
                   <span className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/70 px-2.5 py-0.5 font-mono-tabular text-[10px] font-medium text-white backdrop-blur-sm">
-                    SCANNING
+                    {verifyingCheckIn ? 'VERIFYING...' : 'SCANNING'}
                   </span>
                 </div>
               </div>
@@ -545,16 +620,34 @@ export function StudentAttendance() {
             )}
           </div>
 
+          {hasLocationLockedSession && (
+            <div className="mt-3 flex items-center gap-2 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-2 text-[11px] text-[#737373] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#A3A3A3]">
+              <MapPin className="h-3.5 w-3.5 shrink-0 text-[#0A0A0A] dark:text-[#FAFAFA]" />
+              <span>
+                Campus location verification (150m radius) is active — GPS will be checked on submit.
+              </span>
+            </div>
+          )}
+
           {scanFeedback && (
             <div
               role="alert"
-              className={`mt-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+              className={`mt-4 flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
                 scanFeedback.type === 'ok'
                   ? 'border-[#16A34A]/30 bg-[#16A34A]/5 text-[#16A34A] dark:border-[#3B6824]/40 dark:bg-[#254117]/20 dark:text-[#3B6824]'
+                  : scanFeedback.type === 'late'
+                  ? 'border-[#737373]/40 bg-[#737373]/10 text-[#737373] dark:text-[#A3A3A3]'
                   : 'border-[#DC2626]/30 bg-[#DC2626]/5 text-[#DC2626]'
               }`}
             >
-              {scanFeedback.text}
+              {scanFeedback.type === 'ok' ? (
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              ) : scanFeedback.type === 'late' ? (
+                <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{scanFeedback.text}</span>
             </div>
           )}
 
@@ -566,7 +659,7 @@ export function StudentAttendance() {
               htmlFor="manual-qr-code"
               className="mb-1.5 block text-xs font-medium text-[#737373] dark:text-[#A3A3A3]"
             >
-              Or paste signed token / enter course code manually
+              Or enter 6-digit rolling code / paste signed QR link
             </label>
             <div className="flex gap-2">
               <input
@@ -574,16 +667,17 @@ export function StudentAttendance() {
                 type="text"
                 value={manualCode}
                 onChange={(e) => setManualCode(e.target.value)}
-                placeholder={records[0]?.course ? `e.g. ${records[0].course.code}` : 'e.g. CS-301'}
+                placeholder="e.g. 482910 or athena://checkin?..."
                 className="h-9 min-w-0 flex-1 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 font-mono-tabular text-xs text-[#0A0A0A] placeholder:text-[#A3A3A3] focus:border-[#0A0A0A] focus:outline-none dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA] dark:placeholder:text-[#525252] dark:focus:border-[#FAFAFA]"
               />
               <motion.button
                 type="submit"
+                disabled={verifyingCheckIn}
                 whileTap={{ scale: 0.98 }}
                 transition={SWISS_TAP_TRANSITION}
-                className="h-9 shrink-0 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
+                className="h-9 shrink-0 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
               >
-                Check In
+                {verifyingCheckIn ? 'Verifying...' : 'Check In'}
               </motion.button>
             </div>
           </form>

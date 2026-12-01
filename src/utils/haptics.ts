@@ -22,7 +22,7 @@ const WEB_VIBRATION_PATTERNS: Record<HapticPattern, number | number[]> = {
   error: [30, 50, 30, 50, 30],
 };
 
-let hapticsEnabled = true;
+let hapticsEnabled = false;
 
 export function setHapticsEnabled(enabled: boolean): void {
   hapticsEnabled = enabled;

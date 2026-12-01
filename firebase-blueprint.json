@@ -204,6 +204,51 @@
       },
       "required": ["id", "courseId", "lecturerUid", "termId", "sessionNumber", "date", "status", "tokenNonce", "expiresAt", "createdAt", "updatedAt"]
     },
+    "LiveSession": {
+      "title": "LiveSession",
+      "description": "Anti-cheat rotating QR lecture session storing per-session HMAC secret, grace period, and optional 150m campus geofence.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseCode": { "type": "string", "maxLength": 24 },
+        "termId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sessionNumber": { "type": "number" },
+        "lecturerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionSecret": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "startedAt": { "type": "string", "maxLength": 64 },
+        "endedAt": { "type": "string", "maxLength": 64 },
+        "isActive": { "type": "boolean" },
+        "gracePeriodMinutes": { "type": "number" },
+        "requireCampusLocation": { "type": "boolean" },
+        "campusLat": { "type": "number" },
+        "campusLng": { "type": "number" },
+        "radiusMeters": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "courseId", "termId", "sessionNumber", "lecturerId", "lecturerUid", "sessionSecret", "startedAt", "isActive", "gracePeriodMinutes", "requireCampusLocation", "updatedAt"]
+    },
+    "SessionAttendanceCheckIn": {
+      "title": "SessionAttendanceCheckIn",
+      "description": "Immutable per-student deterministic check-in record keyed by sessionId_studentUid.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enrollmentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["present", "late", "absent", "excused"] },
+        "method": { "type": "string", "enum": ["qr", "code", "rollcall", "excused_approval"] },
+        "checkedInAt": { "type": "string", "maxLength": 64 },
+        "distanceMeters": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sessionId", "enrollmentId", "courseId", "studentId", "studentUid", "lecturerUid", "status", "method", "checkedInAt", "updatedAt"]
+    },
     "AttendanceReceipt": {
       "title": "AttendanceReceipt",
       "description": "Single-use deterministic attendance check-in receipt keyed by sessionId and student.",
@@ -455,8 +500,12 @@
       "description": "Role-scoped student grade records linked to courses and enrollments."
     },
     "/attendance/{recordId}": {
-      "schema": { "$ref": "#/entities/AttendanceRecord" },
-      "description": "Role-scoped student attendance records linked to courses and enrollments."
+      "schema": { "$ref": "#/entities/SessionAttendanceCheckIn" },
+      "description": "Immutable per-session check-in documents (sessionId_studentUid) and enrollment attendance summaries."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/LiveSession" },
+      "description": "Live anti-cheat rolling QR sessions managed by lecturers and admins."
     },
     "/attendance_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/AttendanceSession" },

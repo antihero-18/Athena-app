@@ -63,6 +63,7 @@ import {
   AttendanceSession,
   AttendanceStatus,
   AuditLog,
+  CheckInMethod,
   Course,
   CourseDeadline,
   CourseModule,
@@ -73,8 +74,10 @@ import {
   GradeOverride,
   Hold,
   HoldType,
+  LiveAttendanceSession,
   Role,
   ScheduleSlot,
+  SessionAttendanceRecord,
   Submission,
   ThresholdConfig,
   User,
@@ -84,16 +87,28 @@ import {
   emailToClaimKey,
   formatNameFromEmail,
   getDefaultRouteForRole,
+  hasCanonicalSandboxData,
   isRouteAllowedForRole,
   loadLocalState,
+  loadUiPreferences,
   parseAttendanceQrPayload,
   parseRoleFromEmail,
   resolveInitialFirebaseRole,
   sanitizeId,
   saveLocalState,
+  saveUiPreferences,
 } from '../utils/academicHelpers';
 import { setHapticsEnabled as setGlobalHapticsEnabled, triggerHaptic } from '../utils/haptics';
 import { ParsedCourseRow, ParsedUserRow } from '../utils/imports';
+import {
+  DEFAULT_CAMPUS_RADIUS_METERS,
+  generateSessionSecret,
+  haversineDistanceMeters,
+  parseRollingInput,
+  requestBrowserCoordinates,
+  verifyRollingCode,
+  verifyRollingQrToken,
+} from '../utils/rollingQr';
 import {
   computeCourseAverage,
   DEFAULT_THRESHOLDS,
@@ -252,6 +267,8 @@ interface AcademicContextValue {
   submissions: Submission[];
   attendanceSessions: AttendanceSession[];
   attendanceReceipts: AttendanceReceipt[];
+  liveSessions: LiveAttendanceSession[];
+  sessionCheckIns: SessionAttendanceRecord[];
   excusedRequests: ExcusedAbsenceRequest[];
   invoices: FinancialInvoice[];
   holds: Hold[];
@@ -288,8 +305,26 @@ interface AcademicContextValue {
   ) => Promise<ActionResult>;
   markRollCall: (courseId: string, enrollmentId: string, status: RollCallStatus) => void;
   markAllPresent: (courseId: string) => Promise<ActionResult>;
-  checkInWithQr: (rawPayload: string) => Promise<ActionResult>;
+  checkInWithQr: (
+    rawPayload: string,
+    options?: { coords?: { lat: number; lng: number } | null }
+  ) => Promise<ActionResult & { status?: 'present' | 'late'; distanceMeters?: number }>;
   startNewSession: (courseId: string) => Promise<{ session: AttendanceSession; encodedQr: string }>;
+  startLiveSession: (
+    courseId: string,
+    options?: {
+      gracePeriodMinutes?: number;
+      requireCampusLocation?: boolean;
+      campusLat?: number;
+      campusLng?: number;
+    }
+  ) => Promise<ActionResult & { session?: LiveAttendanceSession }>;
+  endLiveSession: (sessionId: string) => Promise<ActionResult>;
+  overrideSessionAttendance: (
+    sessionId: string,
+    enrollmentId: string,
+    status: RollCallStatus
+  ) => Promise<ActionResult>;
   updateSyllabusCompletion: (courseId: string, value: number) => void;
   updateCourseModules: (courseId: string, modules: CourseModule[]) => Promise<ActionResult>;
   addCourseDeadline: (courseId: string, deadline: Omit<CourseDeadline, 'id'>) => Promise<ActionResult>;
@@ -359,7 +394,12 @@ const AcademicDockContext = createContext<AcademicDockContextValue | null>(null)
 export { parseRoleFromEmail };
 
 export function AcademicProvider({ children }: { children: React.ReactNode }) {
-  const initialLocal = typeof window !== 'undefined' ? loadLocalState() : null;
+  const rawInitialLocal = typeof window !== 'undefined' ? loadLocalState() : null;
+  const initialUiPrefs =
+    typeof window !== 'undefined'
+      ? loadUiPreferences(rawInitialLocal)
+      : { darkMode: false, hapticsEnabled: false };
+  const initialLocal = hasCanonicalSandboxData(rawInitialLocal) ? rawInitialLocal : null;
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -368,9 +408,9 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('local');
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
   const [activeRoute, setActiveRoute] = useState<string>('/');
-  const [darkMode, setDarkMode] = useState<boolean>(initialLocal?.darkMode ?? false);
+  const [darkMode, setDarkMode] = useState<boolean>(initialUiPrefs.darkMode);
   const [hapticsEnabled, setHapticsEnabledState] = useState<boolean>(() => {
-    const initial = initialLocal?.hapticsEnabled ?? true;
+    const initial = initialUiPrefs.hapticsEnabled;
     setGlobalHapticsEnabled(initial);
     return initial;
   });
@@ -379,6 +419,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   currentUserRef.current = currentUser;
   const activeRouteRef = useRef<string>(activeRoute);
   activeRouteRef.current = activeRoute;
+  const darkModeRef = useRef<boolean>(darkMode);
+  darkModeRef.current = darkMode;
+  const hapticsEnabledRef = useRef<boolean>(hapticsEnabled);
+  hapticsEnabledRef.current = hapticsEnabled;
+  const wasSignedInRef = useRef<boolean>(false);
   const pendingSignupMetaRef = useRef<{ name: string; department: Department } | null>(null);
   const ensureRoleInFlightRef = useRef<{
     uid: string;
@@ -404,6 +449,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   );
   const [attendanceReceipts, setAttendanceReceipts] = useState<AttendanceReceipt[]>(
     initialLocal?.attendanceReceipts ?? []
+  );
+  const [liveSessions, setLiveSessions] = useState<LiveAttendanceSession[]>(
+    initialLocal?.liveSessions ?? []
+  );
+  const [sessionCheckIns, setSessionCheckIns] = useState<SessionAttendanceRecord[]>(
+    initialLocal?.sessionCheckIns ?? []
   );
   const [excusedRequests, setExcusedRequests] = useState<ExcusedAbsenceRequest[]>(
     initialLocal?.excusedRequests ?? SEED_EXCUSED_REQUESTS
@@ -439,6 +490,60 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
   const clearErrorBanner = useCallback(() => setLastErrorBanner(null), []);
   const clearPendingGradebookTarget = useCallback(() => setPendingGradebookTarget(null), []);
+
+  const resetToSandboxState = useCallback(() => {
+    const nextSessionNumbers: Record<string, number> = {};
+    SEED_COURSES.forEach((c) => {
+      nextSessionNumbers[c.id] = 17;
+    });
+    const seedAdmissions = SEED_APPLICATIONS ?? SEED_ADMISSIONS;
+
+    setUsers(SEED_USERS);
+    setTerms(SEED_TERMS);
+    setCourses(SEED_COURSES);
+    setEnrollments(SEED_ENROLLMENTS);
+    setSubmissions(SEED_SUBMISSIONS);
+    setAttendanceSessions([]);
+    setAttendanceReceipts([]);
+    setLiveSessions([]);
+    setSessionCheckIns([]);
+    setExcusedRequests(SEED_EXCUSED_REQUESTS);
+    setInvoices(SEED_INVOICES);
+    setHolds(SEED_HOLDS);
+    setAdmissions(seedAdmissions);
+    setGradeOverrides([]);
+    setAuditLogs([]);
+    setAnnouncements(SEED_ANNOUNCEMENTS);
+    setReadIdsList([]);
+    setThresholds(DEFAULT_THRESHOLDS);
+    setActiveSessionNumbers(nextSessionNumbers);
+    setCurrentRollCall({});
+    setPendingGradebookTarget(null);
+    setLastErrorBanner(null);
+
+    saveLocalState({
+      users: SEED_USERS,
+      terms: SEED_TERMS,
+      courses: SEED_COURSES,
+      enrollments: SEED_ENROLLMENTS,
+      submissions: SEED_SUBMISSIONS,
+      attendanceSessions: [],
+      attendanceReceipts: [],
+      liveSessions: [],
+      sessionCheckIns: [],
+      excusedRequests: SEED_EXCUSED_REQUESTS,
+      invoices: SEED_INVOICES,
+      holds: SEED_HOLDS,
+      admissions: seedAdmissions,
+      gradeOverrides: [],
+      auditLogs: [],
+      announcements: SEED_ANNOUNCEMENTS,
+      readIds: [],
+      thresholds: DEFAULT_THRESHOLDS,
+      darkMode: darkModeRef.current,
+      hapticsEnabled: hapticsEnabledRef.current,
+    });
+  }, []);
 
   const surfaceFirestoreFailure = useCallback(
     (err: unknown, op: OperationType, path: string, friendlyFallback: string) => {
@@ -505,8 +610,16 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     setGlobalHapticsEnabled(hapticsEnabled);
   }, [hapticsEnabled]);
 
-  // Persist local fallback continuously
+  // Persist UI preferences independently from academic Cloud Sync / Sandbox state
   useEffect(() => {
+    saveUiPreferences({ darkMode, hapticsEnabled });
+  }, [darkMode, hapticsEnabled]);
+
+  // Persist local Sandbox fallback only when signed out of Firebase and data is canonical
+  useEffect(() => {
+    if (firebaseUser || isLoadingData) return;
+    if (!hasCanonicalSandboxData({ users, terms, courses })) return;
+
     saveLocalState({
       users,
       terms,
@@ -515,6 +628,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       submissions,
       attendanceSessions,
       attendanceReceipts,
+      liveSessions,
+      sessionCheckIns,
       excusedRequests,
       invoices,
       holds,
@@ -528,6 +643,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       hapticsEnabled,
     });
   }, [
+    firebaseUser,
+    isLoadingData,
     users,
     terms,
     courses,
@@ -535,6 +652,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     submissions,
     attendanceSessions,
     attendanceReceipts,
+    liveSessions,
+    sessionCheckIns,
     excusedRequests,
     invoices,
     holds,
@@ -955,9 +1074,16 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         setLinkedIdFromDb(null);
         setCloudSyncStatus('local');
         setIsLoadingData(false);
+        if (wasSignedInRef.current) {
+          wasSignedInRef.current = false;
+          setCurrentUser(null);
+          setActiveRoute('/');
+          resetToSandboxState();
+        }
         return;
       }
 
+      wasSignedInRef.current = true;
       setCloudSyncStatus('syncing');
       setIsLoadingData(true);
 
@@ -1033,7 +1159,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       if (unsubOwnRole) unsubOwnRole();
       unsubAuth();
     };
-  }, [ensureUserRoleDoc]);
+  }, [ensureUserRoleDoc, resetToSandboxState]);
 
   // Attach role-scoped Firestore listeners when signed in
   useEffect(() => {
@@ -1369,6 +1495,82 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             setAttendanceReceipts(list);
           },
           (error) => handleFirestoreError(error, OperationType.LIST, 'attendance_receipts')
+        )
+      );
+
+      const sessionsRef = isDbAdmin
+        ? collection(db, 'sessions')
+        : isDbLecturer
+        ? query(collection(db, 'sessions'), where('lecturerUid', 'in', idKeys))
+        : query(collection(db, 'sessions'), where('isActive', '==', true));
+
+      unsubs.push(
+        onSnapshot(
+          sessionsRef,
+          (snap) => {
+            const list: LiveAttendanceSession[] = [];
+            snap.forEach((d) => {
+              const data = d.data();
+              list.push({
+                id: d.id,
+                courseId: data.courseId,
+                courseCode: data.courseCode,
+                termId: data.termId,
+                sessionNumber: data.sessionNumber,
+                lecturerId: data.lecturerId,
+                lecturerUid: data.lecturerUid,
+                sessionSecret: data.sessionSecret,
+                startedAt: data.startedAt,
+                endedAt: data.endedAt,
+                isActive: Boolean(data.isActive),
+                gracePeriodMinutes:
+                  typeof data.gracePeriodMinutes === 'number' ? data.gracePeriodMinutes : 10,
+                requireCampusLocation: Boolean(data.requireCampusLocation),
+                campusLat: typeof data.campusLat === 'number' ? data.campusLat : undefined,
+                campusLng: typeof data.campusLng === 'number' ? data.campusLng : undefined,
+                radiusMeters: typeof data.radiusMeters === 'number' ? data.radiusMeters : undefined,
+              });
+            });
+            list.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+            setLiveSessions(list);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'sessions')
+        )
+      );
+
+      const liveAttendanceRef = isDbAdmin
+        ? collection(db, 'attendance')
+        : isDbLecturer
+        ? query(collection(db, 'attendance'), where('lecturerUid', 'in', idKeys))
+        : query(collection(db, 'attendance'), where('studentId', 'in', idKeys));
+
+      unsubs.push(
+        onSnapshot(
+          liveAttendanceRef,
+          (snap) => {
+            const list: SessionAttendanceRecord[] = [];
+            snap.forEach((d) => {
+              const data = d.data();
+              if (typeof data.sessionId === 'string' && data.sessionId) {
+                list.push({
+                  id: d.id,
+                  sessionId: data.sessionId,
+                  enrollmentId: data.enrollmentId,
+                  courseId: data.courseId,
+                  studentId: data.studentId,
+                  studentUid: data.studentUid,
+                  lecturerUid: data.lecturerUid,
+                  status: data.status,
+                  method: data.method,
+                  checkedInAt: data.checkedInAt,
+                  distanceMeters:
+                    typeof data.distanceMeters === 'number' ? data.distanceMeters : undefined,
+                });
+              }
+            });
+            setSessionCheckIns(list);
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'attendance')
         )
       );
 
@@ -1920,7 +2122,15 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
           error: 'Sandbox persona switching is disabled while signed in with Firebase Auth.',
         };
       }
-      const existing = users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
+      const normalizedEmail = email.trim().toLowerCase();
+      let existing = users.find((u) => u.email.toLowerCase() === normalizedEmail);
+      if (!existing) {
+        const seedMatch = SEED_USERS.find((u) => u.email.toLowerCase() === normalizedEmail);
+        if (seedMatch) {
+          resetToSandboxState();
+          existing = seedMatch;
+        }
+      }
       if (!existing) {
         triggerHaptic('error');
         return { ok: false, error: 'Sandbox demo account not found.' };
@@ -1930,23 +2140,34 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       triggerHaptic('medium');
       return { ok: true };
     },
-    [firebaseUser, users]
+    [firebaseUser, users, resetToSandboxState]
   );
 
   const switchPersona = useCallback(
     (email: string) => {
       if (firebaseUser) return;
-      const found = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
+      const normalizedEmail = email.trim().toLowerCase();
+      let found = users.find((u) => u.email.toLowerCase() === normalizedEmail);
+      if (!found) {
+        const seedMatch = SEED_USERS.find((u) => u.email.toLowerCase() === normalizedEmail);
+        if (seedMatch) {
+          resetToSandboxState();
+          found = seedMatch;
+        }
+      }
       if (found) {
         triggerHaptic('medium');
         setCurrentUser(found);
         setActiveRoute(getDefaultRouteForRole(found.role));
       }
     },
-    [firebaseUser, users]
+    [firebaseUser, users, resetToSandboxState]
   );
 
   const logout = useCallback(async () => {
+    const hadFirebaseSession = Boolean(firebaseUser) || wasSignedInRef.current;
+    wasSignedInRef.current = false;
+
     if (firebaseUser) {
       try {
         await signOut(auth);
@@ -1954,10 +2175,20 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         // Ignore cleanup failure
       }
     }
+
+    setFirebaseUser(null);
+    setAuthRoleFromDb(null);
+    setLinkedIdFromDb(null);
+    setCloudSyncStatus('local');
+    setIsLoadingData(false);
     setCurrentUser(null);
     setPendingGradebookTarget(null);
     setActiveRoute('/');
-  }, [firebaseUser]);
+
+    if (hadFirebaseSession || !hasCanonicalSandboxData({ users, terms, courses })) {
+      resetToSandboxState();
+    }
+  }, [firebaseUser, users, terms, courses, resetToSandboxState]);
 
   const createTerm = useCallback(
     async (termInput: Omit<AcademicTerm, 'id'>): Promise<ActionResult> => {
@@ -2262,208 +2493,252 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
     [enrollments, markRollCall]
   );
 
-  const startNewSession = useCallback(
-    async (courseId: string): Promise<{ session: AttendanceSession; encodedQr: string }> => {
+  const startLiveSession = useCallback(
+    async (
+      courseId: string,
+      options?: {
+        gracePeriodMinutes?: number;
+        requireCampusLocation?: boolean;
+        campusLat?: number;
+        campusLng?: number;
+      }
+    ): Promise<ActionResult & { session?: LiveAttendanceSession }> => {
+      if (!currentUser || (currentUser.role !== 'lecturer' && currentUser.role !== 'admin')) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Only lecturers or administrators can start live sessions.' };
+      }
+
       const course = courses.find((c) => c.id === courseId);
+      if (!course) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Selected course was not found.' };
+      }
+
+      const requireCampusLocation = Boolean(options?.requireCampusLocation);
+      let campusLat = options?.campusLat;
+      let campusLng = options?.campusLng;
+
+      if (requireCampusLocation && (campusLat === undefined || campusLng === undefined)) {
+        const geo = await requestBrowserCoordinates();
+        if (!geo.ok) {
+          triggerHaptic('error');
+          return {
+            ok: false,
+            error: `Cannot enable Campus Location check: ${geo.error}`,
+          };
+        }
+        campusLat = geo.lat;
+        campusLng = geo.lng;
+      }
+
       const nextNum = (activeSessionNumbers[courseId] ?? 17) + 1;
       setActiveSessionNumbers((prev) => ({ ...prev, [courseId]: nextNum }));
 
-      const sessionId = sanitizeId(`ses-${courseId}-${nextNum}`);
-      const now = Date.now();
-      const expiresAt = new Date(now + 180 * 1000).toISOString();
-      let tokenNonce = `${Math.floor(100000 + Math.random() * 900000)}`;
-      let encodedQr = JSON.stringify({
-        type: 'athena-attendance-v2',
-        sessionId,
-        courseId,
-        courseCode: course?.code ?? courseId,
-        session: nextNum,
-        nonce: tokenNonce,
-        expiresAt: now + 180 * 1000,
-      });
+      const nowIso = new Date().toISOString();
+      const sessionId = sanitizeId(`ses-${courseId}-${nextNum}-${Date.now().toString(36)}`);
+      const lecturerUid = firebaseUser
+        ? sanitizeId(firebaseUser.uid)
+        : course.lecturerUid ?? course.lecturerId ?? currentUser.id;
 
-      if (firebaseUser) {
-        try {
-          const idToken = await firebaseUser.getIdToken();
-          const resp = await fetch('/api/attendance/qr/sign', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({ sessionId, courseId, ttlSeconds: 180 }),
-          });
-          if (resp.ok) {
-            const json = (await resp.json()) as {
-              payload?: { nonce?: string };
-              encodedPayload?: string;
-            };
-            if (json.payload?.nonce && json.encodedPayload) {
-              tokenNonce = json.payload.nonce;
-              encodedQr = json.encodedPayload;
-            }
-          }
-        } catch {
-          // Offline / native fallback keeps deterministic session payload
-        }
-      }
+      const previouslyOpen = liveSessions.filter(
+        (s) => s.courseId === courseId && s.isActive
+      );
 
-      const sessionObj: AttendanceSession = {
+      const newSession: LiveAttendanceSession = {
         id: sessionId,
         courseId,
-        lecturerUid: course?.lecturerUid ?? course?.lecturerId ?? (currentUser?.id || 'lec-1'),
-        termId: course?.termId ?? 'term-2026-fa',
+        courseCode: course.code,
+        termId: course.termId ?? 'term-2026-fa',
         sessionNumber: nextNum,
-        date: new Date().toISOString().slice(0, 10),
-        status: 'open',
-        tokenNonce,
-        expiresAt,
-        createdAt: new Date().toISOString(),
+        lecturerId: course.lecturerId,
+        lecturerUid,
+        sessionSecret: generateSessionSecret(),
+        startedAt: nowIso,
+        isActive: true,
+        gracePeriodMinutes:
+          typeof options?.gracePeriodMinutes === 'number' && options.gracePeriodMinutes >= 0
+            ? Math.min(120, Math.round(options.gracePeriodMinutes))
+            : 10,
+        requireCampusLocation,
+        ...(requireCampusLocation && campusLat !== undefined && campusLng !== undefined
+          ? {
+              campusLat,
+              campusLng,
+              radiusMeters: DEFAULT_CAMPUS_RADIUS_METERS,
+            }
+          : {}),
       };
 
-      setAttendanceSessions((prev) => {
-        const filtered = prev.filter((s) => s.id !== sessionId);
-        return [sessionObj, ...filtered];
-      });
+      const prevLiveSessions = liveSessions;
+      setLiveSessions((prev) => [
+        newSession,
+        ...prev.map((s) =>
+          s.courseId === courseId && s.isActive
+            ? { ...s, isActive: false, endedAt: nowIso }
+            : s
+        ),
+      ]);
 
       if (firebaseUser) {
         try {
-          await setDoc(doc(db, 'attendance_sessions', sessionId), {
-            ...sessionObj,
+          await Promise.all(
+            previouslyOpen.map((openSes) =>
+              updateDoc(doc(db, 'sessions', openSes.id), {
+                isActive: false,
+                endedAt: nowIso,
+                updatedAt: serverTimestamp(),
+              }).catch(() => undefined)
+            )
+          );
+
+          await setDoc(doc(db, 'sessions', sessionId), {
+            ...newSession,
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
-          surfaceFirestoreFailure(err, OperationType.WRITE, `attendance_sessions/${sessionId}`, 'Session sync failed.');
+          setLiveSessions(prevLiveSessions);
+          surfaceFirestoreFailure(
+            err,
+            OperationType.CREATE,
+            `sessions/${sessionId}`,
+            'Could not launch live attendance session.'
+          );
+          triggerHaptic('error');
+          return { ok: false, error: 'Failed to create live attendance session in Firestore.' };
         }
       }
 
-      return { session: sessionObj, encodedQr };
+      triggerHaptic('success');
+      return {
+        ok: true,
+        session: newSession,
+        message: `Live Session #${nextNum} active for ${course.code} (${newSession.gracePeriodMinutes}m grace${
+          requireCampusLocation ? ' · 150m GPS lock' : ''
+        }).`,
+      };
     },
-    [courses, activeSessionNumbers, firebaseUser, currentUser, surfaceFirestoreFailure]
+    [currentUser, courses, activeSessionNumbers, firebaseUser, liveSessions, surfaceFirestoreFailure]
   );
 
-  const checkInWithQr = useCallback(
-    async (rawPayload: string): Promise<ActionResult> => {
-      if (!currentUser || currentUser.role !== 'student') {
+  const endLiveSession = useCallback(
+    async (sessionId: string): Promise<ActionResult> => {
+      if (!currentUser || (currentUser.role !== 'lecturer' && currentUser.role !== 'admin')) {
         triggerHaptic('error');
-        return { ok: false, error: 'Only student accounts can check into lectures.' };
+        return { ok: false, error: 'Only lecturers or administrators can end sessions.' };
       }
 
-      const parsed = parseAttendanceQrPayload(rawPayload);
-      if (!parsed) {
-        triggerHaptic('error');
-        return { ok: false, error: 'Empty or unreadable QR code.' };
-      }
-
-      // If signed server token is present and Firebase is active, verify HMAC & expiry server-side
-      if (parsed.type === 'athena-attendance-v2' && parsed.signature && firebaseUser) {
-        try {
-          const idToken = await firebaseUser.getIdToken();
-          const resp = await fetch('/api/attendance/qr/verify', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({ payload: parsed.rawObject }),
-          });
-          if (!resp.ok) {
-            const errJson = (await resp.json().catch(() => ({}))) as { reason?: string };
-            triggerHaptic('error');
-            return {
-              ok: false,
-              error: errJson.reason ?? 'QR token verification failed or expired.',
-            };
-          }
-        } catch {
-          if (parsed.expiresAt && Date.now() > parsed.expiresAt) {
-            triggerHaptic('error');
-            return { ok: false, error: 'Attendance session QR code has expired.' };
-          }
-        }
-      } else if (parsed.expiresAt && Date.now() > parsed.expiresAt) {
-        triggerHaptic('error');
-        return { ok: false, error: 'Attendance session QR code has expired.' };
-      }
-
-      const norm = (val: string) => val.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-      const idNorm = norm(parsed.courseId);
-      const codeNorm = norm(parsed.courseCode);
-
-      const matchedCourse = courses.find((c) => {
-        if (parsed.courseId && c.id.toLowerCase() === parsed.courseId.trim().toLowerCase()) {
-          return true;
-        }
-        if (parsed.courseCode && c.code.toLowerCase() === parsed.courseCode.trim().toLowerCase()) {
-          return true;
-        }
-        return (idNorm && norm(c.id) === idNorm) || (codeNorm && norm(c.code) === codeNorm);
-      });
-
-      if (!matchedCourse) {
-        triggerHaptic('error');
-        return { ok: false, error: 'QR code does not match any active course in the catalog.' };
-      }
-
-      const target = enrollments.find(
-        (e) =>
-          e.studentId === currentUser.id &&
-          e.courseId === matchedCourse.id &&
-          e.status === 'enrolled'
-      );
+      const target = liveSessions.find((s) => s.id === sessionId);
       if (!target) {
-        triggerHaptic('error');
-        return { ok: false, error: `You are not currently enrolled in ${matchedCourse.code}.` };
+        return { ok: false, error: 'Session not found.' };
       }
 
-      const sessionNum = parsed.sessionNumber ?? activeSessionNumbers[matchedCourse.id] ?? 17;
-      const sessionId = parsed.sessionId ?? sanitizeId(`ses-${matchedCourse.id}-${sessionNum}`);
-      const receiptId = sanitizeId(`rcp-${sessionId}-${currentUser.id}`);
+      const endedAt = new Date().toISOString();
+      const prevSessions = liveSessions;
+      setLiveSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, isActive: false, endedAt } : s))
+      );
 
-      if (attendanceReceipts.some((r) => r.id === receiptId)) {
-        triggerHaptic('error');
-        return {
-          ok: false,
-          error: `Already checked in for ${matchedCourse.code} · Session #${sessionNum}.`,
-        };
+      if (firebaseUser) {
+        try {
+          await updateDoc(doc(db, 'sessions', sessionId), {
+            isActive: false,
+            endedAt,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          setLiveSessions(prevSessions);
+          surfaceFirestoreFailure(
+            err,
+            OperationType.UPDATE,
+            `sessions/${sessionId}`,
+            'Could not close live session.'
+          );
+          triggerHaptic('error');
+          return { ok: false, error: 'Failed to close session in Firestore.' };
+        }
       }
 
-      const rollKey = `${matchedCourse.id}::${sessionNum}::${target.id}`;
-      const prevStatus = currentRollCall[rollKey];
-      if (prevStatus === 'present') {
+      triggerHaptic('medium');
+      return { ok: true, message: `Session #${target.sessionNumber} closed.` };
+    },
+    [currentUser, liveSessions, firebaseUser, surfaceFirestoreFailure]
+  );
+
+  const overrideSessionAttendance = useCallback(
+    async (
+      sessionId: string,
+      enrollmentId: string,
+      status: RollCallStatus
+    ): Promise<ActionResult> => {
+      if (!currentUser || (currentUser.role !== 'lecturer' && currentUser.role !== 'admin')) {
         triggerHaptic('error');
-        return {
-          ok: false,
-          error: `Already checked in for ${matchedCourse.code} · Session #${sessionNum}.`,
-        };
+        return { ok: false, error: 'Only lecturers can override attendance status.' };
       }
 
-      const nextTotal =
-        prevStatus === 'absent' ? target.totalSessions : Math.min(200, target.totalSessions + 1);
-      const nextAttended = Math.min(nextTotal, target.sessionsAttended + 1);
+      const session = liveSessions.find((s) => s.id === sessionId);
+      const target = enrollments.find((e) => e.id === enrollmentId);
+      if (!session || !target) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Session or student enrollment not found.' };
+      }
+
+      const existingRecord = sessionCheckIns.find(
+        (r) =>
+          r.sessionId === sessionId &&
+          (r.enrollmentId === enrollmentId || r.studentId === target.studentId)
+      );
+
+      if (existingRecord?.status === status) {
+        return { ok: true };
+      }
+
+      const countsAsPresent = (st?: RollCallStatus) =>
+        st === 'present' || st === 'late' || st === 'excused';
+
+      const prevStatus = existingRecord?.status;
+      const nextTotal = !existingRecord ? Math.min(200, target.totalSessions + 1) : target.totalSessions;
+      let nextAttended = target.sessionsAttended;
+      if (!existingRecord) {
+        nextAttended = countsAsPresent(status)
+          ? Math.min(nextTotal, target.sessionsAttended + 1)
+          : target.sessionsAttended;
+      } else if (!countsAsPresent(prevStatus) && countsAsPresent(status)) {
+        nextAttended = Math.min(nextTotal, target.sessionsAttended + 1);
+      } else if (countsAsPresent(prevStatus) && !countsAsPresent(status)) {
+        nextAttended = Math.max(0, target.sessionsAttended - 1);
+      }
+
+      const studentUid = target.studentUid ?? target.studentId;
+      const lecturerUid =
+        session.lecturerUid ??
+        target.lecturerUid ??
+        (firebaseUser ? sanitizeId(firebaseUser.uid) : currentUser.id);
+      const recordId = existingRecord?.id ?? sanitizeId(`${sessionId}_${studentUid}`);
       const nowIso = new Date().toISOString();
-      const studentUid = target.studentUid ?? (firebaseUser ? sanitizeId(firebaseUser.uid) : currentUser.id);
-      const lecturerUid = target.lecturerUid ?? matchedCourse.lecturerUid ?? studentUid;
 
-      const newReceipt: AttendanceReceipt = {
-        id: receiptId,
+      const updatedRecord: SessionAttendanceRecord = {
+        id: recordId,
         sessionId,
         enrollmentId: target.id,
-        courseId: matchedCourse.id,
+        courseId: session.courseId,
         studentId: target.studentId,
         studentUid,
         lecturerUid,
-        status: 'present',
-        method: 'qr' as AttendanceMethod,
-        recordedAt: nowIso,
+        status,
+        method: 'rollcall',
+        checkedInAt: existingRecord?.checkedInAt ?? nowIso,
       };
 
-      const prevRollCall = currentRollCall;
+      const prevCheckIns = sessionCheckIns;
       const prevEnrollments = enrollments;
-      const prevReceipts = attendanceReceipts;
+      const rollKey = `${session.courseId}::${session.sessionNumber}::${target.id}`;
+      const prevRollCall = currentRollCall;
 
-      setCurrentRollCall((prev) => ({ ...prev, [rollKey]: 'present' }));
-      setAttendanceReceipts((prev) => [newReceipt, ...prev]);
+      setSessionCheckIns((prev) => {
+        const without = prev.filter((r) => r.id !== recordId);
+        return [updatedRecord, ...without];
+      });
+      setCurrentRollCall((prev) => ({ ...prev, [rollKey]: status }));
       setEnrollments((prev) =>
         prev.map((enr) =>
           enr.id === target.id
@@ -2471,23 +2746,20 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             : enr
         )
       );
+      triggerHaptic('light');
 
       if (firebaseUser) {
-        const attId = sanitizeId(`att-${target.id}`);
         try {
-          // Ensure an open session exists when using static course QR tokens in preview
-          const sesSnap = await getDoc(doc(db, 'attendance_sessions', sessionId));
-          if (sesSnap.exists()) {
-            const sesData = sesSnap.data();
-            if (sesData.status === 'closed') {
-              setCurrentRollCall(prevRollCall);
-              setAttendanceReceipts(prevReceipts);
-              setEnrollments(prevEnrollments);
-              triggerHaptic('error');
-              return { ok: false, error: 'This attendance session has been closed by the lecturer.' };
-            }
-            await setDoc(doc(db, 'attendance_receipts', receiptId), {
-              ...newReceipt,
+          if (existingRecord) {
+            await updateDoc(doc(db, 'attendance', recordId), {
+              status,
+              method: 'rollcall',
+              checkedInAt: updatedRecord.checkedInAt,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(doc(db, 'attendance', recordId), {
+              ...updatedRecord,
               updatedAt: serverTimestamp(),
             });
           }
@@ -2497,51 +2769,378 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             totalSessions: nextTotal,
             updatedAt: serverTimestamp(),
           });
-
-          const attRef = doc(db, 'attendance', attId);
-          const attSnap = await getDoc(attRef);
-          if (attSnap.exists()) {
-            await updateDoc(attRef, {
-              sessionsAttended: nextAttended,
-              totalSessions: nextTotal,
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            await setDoc(attRef, {
-              id: attId,
-              enrollmentId: target.id,
-              studentId: target.studentId,
-              studentUid,
-              courseId: target.courseId,
-              lecturerUid,
-              sessionsAttended: nextAttended,
-              totalSessions: nextTotal,
-              updatedAt: serverTimestamp(),
-            });
-          }
         } catch (err) {
-          setCurrentRollCall(prevRollCall);
-          setAttendanceReceipts(prevReceipts);
+          setSessionCheckIns(prevCheckIns);
           setEnrollments(prevEnrollments);
-          surfaceFirestoreFailure(err, OperationType.UPDATE, `enrollments/${target.id}`, 'QR check-in failed.');
+          setCurrentRollCall(prevRollCall);
+          surfaceFirestoreFailure(
+            err,
+            OperationType.WRITE,
+            `attendance/${recordId}`,
+            'Manual attendance override failed.'
+          );
           triggerHaptic('error');
-          return { ok: false, error: 'Failed to persist QR check-in.' };
+          return { ok: false, error: 'Failed to save attendance override.' };
+        }
+      }
+
+      return { ok: true, message: `Marked student ${status}.` };
+    },
+    [
+      currentUser,
+      liveSessions,
+      enrollments,
+      sessionCheckIns,
+      currentRollCall,
+      firebaseUser,
+      surfaceFirestoreFailure,
+    ]
+  );
+
+  const startNewSession = useCallback(
+    async (courseId: string): Promise<{ session: AttendanceSession; encodedQr: string }> => {
+      const res = await startLiveSession(courseId, {
+        gracePeriodMinutes: 10,
+        requireCampusLocation: false,
+      });
+      const course = courses.find((c) => c.id === courseId);
+      const live = res.session;
+      const sessionObj: AttendanceSession = {
+        id: live?.id ?? sanitizeId(`ses-${courseId}-${Date.now()}`),
+        courseId,
+        lecturerUid: live?.lecturerUid ?? course?.lecturerUid ?? currentUser?.id ?? 'lec-1',
+        termId: live?.termId ?? course?.termId ?? 'term-2026-fa',
+        sessionNumber: live?.sessionNumber ?? (activeSessionNumbers[courseId] ?? 17),
+        date: new Date().toISOString().slice(0, 10),
+        status: 'open',
+        tokenNonce: live?.sessionSecret ?? generateSessionSecret(),
+        expiresAt: new Date(Date.now() + 15000).toISOString(),
+        createdAt: live?.startedAt ?? new Date().toISOString(),
+      };
+      return {
+        session: sessionObj,
+        encodedQr: `athena://checkin?s=${encodeURIComponent(sessionObj.id)}`,
+      };
+    },
+    [startLiveSession, courses, currentUser, activeSessionNumbers]
+  );
+
+  const checkInWithQr = useCallback(
+    async (
+      rawPayload: string,
+      options?: { coords?: { lat: number; lng: number } | null }
+    ): Promise<ActionResult & { status?: 'present' | 'late'; distanceMeters?: number }> => {
+      if (!currentUser || currentUser.role !== 'student') {
+        triggerHaptic('error');
+        return { ok: false, error: 'Only student accounts can check into lectures.' };
+      }
+
+      const parsed = parseRollingInput(rawPayload);
+      if (parsed.kind === 'invalid') {
+        triggerHaptic('error');
+        return {
+          ok: false,
+          error: 'Unrecognized code. Scan the live QR screen or enter the 6-digit rolling code.',
+        };
+      }
+
+      let matchedSession: LiveAttendanceSession | null = null;
+      let checkInMethod: CheckInMethod = parsed.kind === 'qr' ? 'qr' : 'code';
+
+      if (parsed.kind === 'qr') {
+        let candidate = liveSessions.find((s) => s.id === parsed.sessionId) ?? null;
+
+        if (!candidate && firebaseUser) {
+          try {
+            const snap = await getDoc(doc(db, 'sessions', sanitizeId(parsed.sessionId)));
+            if (snap.exists()) {
+              const data = snap.data();
+              candidate = {
+                id: snap.id,
+                courseId: data.courseId,
+                courseCode: data.courseCode,
+                termId: data.termId,
+                sessionNumber: data.sessionNumber,
+                lecturerId: data.lecturerId,
+                lecturerUid: data.lecturerUid,
+                sessionSecret: data.sessionSecret,
+                startedAt: data.startedAt,
+                endedAt: data.endedAt,
+                isActive: Boolean(data.isActive),
+                gracePeriodMinutes:
+                  typeof data.gracePeriodMinutes === 'number' ? data.gracePeriodMinutes : 10,
+                requireCampusLocation: Boolean(data.requireCampusLocation),
+                campusLat: typeof data.campusLat === 'number' ? data.campusLat : undefined,
+                campusLng: typeof data.campusLng === 'number' ? data.campusLng : undefined,
+                radiusMeters: typeof data.radiusMeters === 'number' ? data.radiusMeters : undefined,
+              };
+            }
+          } catch {
+            // Closed or missing session
+          }
+        }
+
+        if (!candidate || !candidate.isActive) {
+          triggerHaptic('error');
+          return {
+            ok: false,
+            error: 'This attendance session has closed or is no longer active.',
+          };
+        }
+
+        const verifyRes = await verifyRollingQrToken({
+          sessionId: candidate.id,
+          sessionSecret: candidate.sessionSecret,
+          step: parsed.step,
+          sig: parsed.sig,
+        });
+
+        if (!verifyRes.ok) {
+          triggerHaptic('error');
+          return { ok: false, error: verifyRes.message };
+        }
+
+        matchedSession = candidate;
+      } else {
+        const enrolledCourseIds = new Set(
+          enrollments
+            .filter((e) => e.studentId === currentUser.id && e.status === 'enrolled')
+            .map((e) => e.courseId)
+        );
+
+        let activeCandidates = liveSessions.filter(
+          (s) => s.isActive && enrolledCourseIds.has(s.courseId)
+        );
+
+        if (activeCandidates.length === 0 && firebaseUser) {
+          try {
+            const snap = await getDocs(
+              query(collection(db, 'sessions'), where('isActive', '==', true))
+            );
+            const fetched: LiveAttendanceSession[] = [];
+            snap.forEach((d) => {
+              const data = d.data();
+              if (enrolledCourseIds.has(data.courseId)) {
+                fetched.push({
+                  id: d.id,
+                  courseId: data.courseId,
+                  courseCode: data.courseCode,
+                  termId: data.termId,
+                  sessionNumber: data.sessionNumber,
+                  lecturerId: data.lecturerId,
+                  lecturerUid: data.lecturerUid,
+                  sessionSecret: data.sessionSecret,
+                  startedAt: data.startedAt,
+                  endedAt: data.endedAt,
+                  isActive: Boolean(data.isActive),
+                  gracePeriodMinutes:
+                    typeof data.gracePeriodMinutes === 'number' ? data.gracePeriodMinutes : 10,
+                  requireCampusLocation: Boolean(data.requireCampusLocation),
+                  campusLat: typeof data.campusLat === 'number' ? data.campusLat : undefined,
+                  campusLng: typeof data.campusLng === 'number' ? data.campusLng : undefined,
+                  radiusMeters:
+                    typeof data.radiusMeters === 'number' ? data.radiusMeters : undefined,
+                });
+              }
+            });
+            activeCandidates = fetched;
+          } catch {
+            // Fall through to no active sessions
+          }
+        }
+
+        if (activeCandidates.length === 0) {
+          triggerHaptic('error');
+          return {
+            ok: false,
+            error: 'No active lecture session is open for your enrolled courses.',
+          };
+        }
+
+        let expiredMessage: string | null = null;
+        for (const candidate of activeCandidates) {
+          const verifyRes = await verifyRollingCode({
+            sessionId: candidate.id,
+            sessionSecret: candidate.sessionSecret,
+            code6: parsed.code6,
+          });
+          if (verifyRes.ok) {
+            matchedSession = candidate;
+            break;
+          }
+          if (verifyRes.reason === 'expired') {
+            expiredMessage = verifyRes.message;
+          }
+        }
+
+        if (!matchedSession) {
+          triggerHaptic('error');
+          return {
+            ok: false,
+            error: expiredMessage ?? 'Invalid 6-digit rolling code. Check the live screen.',
+          };
+        }
+      }
+
+      const matchedCourse = courses.find((c) => c.id === matchedSession!.courseId);
+      const target = enrollments.find(
+        (e) =>
+          e.studentId === currentUser.id &&
+          e.courseId === matchedSession!.courseId &&
+          e.status === 'enrolled'
+      );
+
+      if (!target) {
+        triggerHaptic('error');
+        return {
+          ok: false,
+          error: `You are not actively enrolled in ${matchedCourse?.code ?? matchedSession.courseId}.`,
+        };
+      }
+
+      const studentUid = firebaseUser ? sanitizeId(firebaseUser.uid) : currentUser.id;
+      const docId = sanitizeId(`${matchedSession.id}_${studentUid}`);
+
+      const alreadyCheckedIn = sessionCheckIns.some(
+        (r) =>
+          r.id === docId ||
+          (r.sessionId === matchedSession!.id && r.studentId === currentUser.id)
+      );
+      if (alreadyCheckedIn) {
+        triggerHaptic('error');
+        return {
+          ok: false,
+          error: `Already Checked In for ${matchedCourse?.code ?? matchedSession.courseId} · Session #${matchedSession.sessionNumber}.`,
+        };
+      }
+
+      let distanceMeters: number | undefined;
+      if (
+        matchedSession.requireCampusLocation &&
+        matchedSession.campusLat !== undefined &&
+        matchedSession.campusLng !== undefined
+      ) {
+        let coords = options?.coords ?? null;
+        if (!coords) {
+          const geo = await requestBrowserCoordinates();
+          if (!geo.ok) {
+            triggerHaptic('error');
+            return {
+              ok: false,
+              error: `Campus location required (150m): ${geo.error}`,
+            };
+          }
+          coords = { lat: geo.lat, lng: geo.lng };
+        }
+
+        distanceMeters = haversineDistanceMeters(
+          coords.lat,
+          coords.lng,
+          matchedSession.campusLat,
+          matchedSession.campusLng
+        );
+        const maxRadius = matchedSession.radiusMeters ?? DEFAULT_CAMPUS_RADIUS_METERS;
+        if (distanceMeters > maxRadius) {
+          triggerHaptic('error');
+          return {
+            ok: false,
+            error: `Outside campus radius (${distanceMeters}m away, max ${maxRadius}m). Ask your lecturer for a manual override.`,
+          };
+        }
+      }
+
+      const elapsedMinutes =
+        (Date.now() - new Date(matchedSession.startedAt).getTime()) / 60_000;
+      const attendanceStatus: 'present' | 'late' =
+        elapsedMinutes <= matchedSession.gracePeriodMinutes ? 'present' : 'late';
+
+      const nowIso = new Date().toISOString();
+      const lecturerUid =
+        matchedSession.lecturerUid ?? target.lecturerUid ?? matchedCourse?.lecturerUid ?? studentUid;
+
+      const newCheckIn: SessionAttendanceRecord = {
+        id: docId,
+        sessionId: matchedSession.id,
+        enrollmentId: target.id,
+        courseId: matchedSession.courseId,
+        studentId: target.studentId,
+        studentUid,
+        lecturerUid,
+        status: attendanceStatus,
+        method: checkInMethod,
+        checkedInAt: nowIso,
+        ...(distanceMeters !== undefined ? { distanceMeters } : {}),
+      };
+
+      const nextTotal = Math.min(200, target.totalSessions + 1);
+      const nextAttended = Math.min(nextTotal, target.sessionsAttended + 1);
+      const rollKey = `${matchedSession.courseId}::${matchedSession.sessionNumber}::${target.id}`;
+
+      const prevCheckIns = sessionCheckIns;
+      const prevEnrollments = enrollments;
+      const prevRollCall = currentRollCall;
+
+      setSessionCheckIns((prev) => [newCheckIn, ...prev]);
+      setCurrentRollCall((prev) => ({ ...prev, [rollKey]: attendanceStatus }));
+      setEnrollments((prev) =>
+        prev.map((enr) =>
+          enr.id === target.id
+            ? { ...enr, sessionsAttended: nextAttended, totalSessions: nextTotal }
+            : enr
+        )
+      );
+
+      if (firebaseUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'attendance', docId), {
+            ...newCheckIn,
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'enrollments', target.id), {
+            sessionsAttended: nextAttended,
+            totalSessions: nextTotal,
+            updatedAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          setSessionCheckIns(prevCheckIns);
+          setEnrollments(prevEnrollments);
+          setCurrentRollCall(prevRollCall);
+          triggerHaptic('error');
+          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+          if (msg.includes('permission') || msg.includes('already')) {
+            return {
+              ok: false,
+              error: 'Already Checked In or session is closed. Ask your lecturer if you need a manual override.',
+            };
+          }
+          surfaceFirestoreFailure(
+            err,
+            OperationType.CREATE,
+            `attendance/${docId}`,
+            'QR check-in failed.'
+          );
+          return { ok: false, error: 'Failed to persist attendance check-in.' };
         }
       }
 
       triggerHaptic('success');
+      const statusLabel = attendanceStatus === 'present' ? 'Present' : 'Late';
       return {
         ok: true,
-        message: `Checked in to ${matchedCourse.code} — ${matchedCourse.title} (Session #${sessionNum}).`,
+        status: attendanceStatus,
+        distanceMeters,
+        message: `Checked in (${statusLabel}) — ${matchedCourse?.code ?? matchedSession.courseId} · Session #${matchedSession.sessionNumber}.`,
       };
     },
     [
       currentUser,
       firebaseUser,
+      liveSessions,
       courses,
       enrollments,
-      activeSessionNumbers,
-      attendanceReceipts,
+      sessionCheckIns,
       currentRollCall,
       surfaceFirestoreFailure,
     ]
@@ -4135,6 +4734,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         submissions,
         attendanceSessions,
         attendanceReceipts,
+        liveSessions,
+        sessionCheckIns,
         excusedRequests,
         invoices,
         holds,
@@ -4165,6 +4766,9 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         markAllPresent,
         checkInWithQr,
         startNewSession,
+        startLiveSession,
+        endLiveSession,
+        overrideSessionAttendance,
         updateSyllabusCompletion,
         updateCourseModules,
         addCourseDeadline,

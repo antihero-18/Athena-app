@@ -11,14 +11,22 @@ import {
   FinancialInvoice,
   GradeOverride,
   Hold,
+  LiveAttendanceSession,
   Role,
+  SessionAttendanceRecord,
   Submission,
   ThresholdConfig,
   User,
 } from '../types/academic';
 
 export const LOCAL_STORAGE_KEY = 'athena_academic_state_v3';
+export const UI_PREFS_STORAGE_KEY = 'athena_ui_prefs_v1';
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'edo.niyakha@gmail.com';
+export const CANONICAL_SANDBOX_EMAILS = [
+  'maya@student.edu',
+  'prof.henrik@lecturer.edu',
+  'director@admin.edu',
+] as const;
 
 export function sanitizeId(raw: string): string {
   const clean = raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120);
@@ -76,6 +84,8 @@ export interface PersistedLocalState {
   submissions: Submission[];
   attendanceSessions: AttendanceSession[];
   attendanceReceipts: AttendanceReceipt[];
+  liveSessions?: LiveAttendanceSession[];
+  sessionCheckIns?: SessionAttendanceRecord[];
   excusedRequests: ExcusedAbsenceRequest[];
   invoices: FinancialInvoice[];
   holds: Hold[];
@@ -87,6 +97,55 @@ export interface PersistedLocalState {
   thresholds: ThresholdConfig;
   darkMode: boolean;
   hapticsEnabled?: boolean;
+}
+
+export interface UiPreferences {
+  darkMode: boolean;
+  hapticsEnabled: boolean;
+}
+
+export function loadUiPreferences(legacyLocal?: Partial<PersistedLocalState> | null): UiPreferences {
+  try {
+    const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UiPreferences>;
+      return {
+        darkMode: Boolean(parsed.darkMode),
+        hapticsEnabled: Boolean(parsed.hapticsEnabled ?? false),
+      };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return {
+    darkMode: Boolean(legacyLocal?.darkMode ?? false),
+    hapticsEnabled: false,
+  };
+}
+
+export function saveUiPreferences(prefs: UiPreferences): void {
+  try {
+    window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function hasCanonicalSandboxData(
+  state: Pick<Partial<PersistedLocalState>, 'users' | 'terms' | 'courses'> | null | undefined
+): boolean {
+  if (!state || !Array.isArray(state.users) || !Array.isArray(state.terms) || !Array.isArray(state.courses)) {
+    return false;
+  }
+  if (state.terms.length === 0 || state.courses.length === 0) {
+    return false;
+  }
+  const emailSet = new Set(
+    state.users
+      .map((u) => (typeof u?.email === 'string' ? u.email.trim().toLowerCase() : ''))
+      .filter(Boolean)
+  );
+  return CANONICAL_SANDBOX_EMAILS.every((requiredEmail) => emailSet.has(requiredEmail));
 }
 
 export function loadLocalState(): Partial<PersistedLocalState> | null {

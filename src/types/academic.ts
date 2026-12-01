@@ -197,6 +197,41 @@ export interface AttendanceReceipt {
   recordedAt: string;
 }
 
+export interface LiveAttendanceSession {
+  id: string;
+  courseId: string;
+  courseCode?: string;
+  termId: string;
+  sessionNumber: number;
+  lecturerId: string;
+  lecturerUid: string;
+  sessionSecret: string;
+  startedAt: string;
+  endedAt?: string;
+  isActive: boolean;
+  gracePeriodMinutes: number;
+  requireCampusLocation: boolean;
+  campusLat?: number;
+  campusLng?: number;
+  radiusMeters?: number;
+}
+
+export type CheckInMethod = 'qr' | 'code' | 'rollcall' | 'excused_approval';
+
+export interface SessionAttendanceRecord {
+  id: string;
+  sessionId: string;
+  enrollmentId: string;
+  courseId: string;
+  studentId: string;
+  studentUid: string;
+  lecturerUid: string;
+  status: AttendanceStatus;
+  method: CheckInMethod;
+  checkedInAt: string;
+  distanceMeters?: number;
+}
+
 export interface ExcusedAbsenceRequest {
   id: string;
   enrollmentId: string;

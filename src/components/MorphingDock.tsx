@@ -68,27 +68,6 @@ const DOCK_ENTRANCE_REDUCED_INITIAL = { opacity: 0 } as const;
 const DOCK_ENTRANCE_ANIMATE = { opacity: 1, y: 0 } as const;
 const DOCK_ENTRANCE_REDUCED_TRANSITION = { duration: 0.12 } as const;
 
-const DOCK_MORPH_SPRING = {
-  type: 'spring',
-  stiffness: 420,
-  damping: 32,
-  mass: 0.8,
-} as const;
-
-const DOCK_MORPH_REDUCED_TRANSITION = { duration: 0.08 } as const;
-
-const PILL_INITIAL = { opacity: 0, scale: 0.9, y: 4 } as const;
-const PILL_ANIMATE = { opacity: 1, scale: 1, y: 0 } as const;
-const PILL_EXIT = { opacity: 0, scale: 0.9, y: 2 } as const;
-
-const DOCK_INITIAL = { opacity: 0, scale: 0.92, y: 6 } as const;
-const DOCK_ANIMATE = { opacity: 1, scale: 1, y: 0 } as const;
-const DOCK_EXIT = { opacity: 0, scale: 0.92, y: 4 } as const;
-
-const REDUCED_FADE_INITIAL = { opacity: 0 } as const;
-const REDUCED_FADE_ANIMATE = { opacity: 1 } as const;
-const REDUCED_FADE_EXIT = { opacity: 0 } as const;
-
 const BUBBLE_SPRING = {
   type: 'spring',
   stiffness: 500,
@@ -116,7 +95,6 @@ const translateZTransformTemplate = (_latest: unknown, generatedTransform: strin
     ? `${generatedTransform} translateZ(0)`
     : 'translateZ(0)';
 
-const AUTO_COLLAPSE_MS = 2200;
 const SCRUB_HOLD_DELAY_MS = 140;
 const SCRUB_DRAG_THRESHOLD_PX = 8;
 const TOUCH_SYNTHETIC_MOUSE_GUARD_MS = 650;
@@ -134,7 +112,6 @@ const MorphingDockContent = memo(function MorphingDockContent({
 }: MorphingDockContentProps) {
   const prefersReducedMotion = useStableReducedMotion();
 
-  const [isExpanded, setIsExpanded] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
@@ -142,14 +119,12 @@ const MorphingDockContent = memo(function MorphingDockContent({
   const dockRef = useRef<HTMLElement | null>(null);
   const buttonRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
-  const collapseTimerRef = useRef<number | null>(null);
   const scrubHoldTimerRef = useRef<number | null>(null);
   const lastTouchAtRef = useRef<number>(0);
   const pointerDownRef = useRef<{
     pointerId: number;
     startX: number;
     downAt: number;
-    wasExpanded: boolean;
   } | null>(null);
   const isScrubbingRef = useRef(false);
   const hoveredIndexRef = useRef<number | null>(null);
@@ -165,13 +140,6 @@ const MorphingDockContent = memo(function MorphingDockContent({
 
   const activeItem = navItems[activeIndex] ?? navItems[0];
 
-  const clearCollapseTimer = useCallback(() => {
-    if (collapseTimerRef.current !== null) {
-      window.clearTimeout(collapseTimerRef.current);
-      collapseTimerRef.current = null;
-    }
-  }, []);
-
   const clearScrubHoldTimer = useCallback(() => {
     if (scrubHoldTimerRef.current !== null) {
       window.clearTimeout(scrubHoldTimerRef.current);
@@ -179,38 +147,21 @@ const MorphingDockContent = memo(function MorphingDockContent({
     }
   }, []);
 
-  const collapseImmediately = useCallback(() => {
-    clearCollapseTimer();
+  // Reset transient scrub state if role changes
+  useEffect(() => {
+    pointerDownRef.current = null;
     clearScrubHoldTimer();
     isScrubbingRef.current = false;
     hoveredIndexRef.current = null;
-    setIsExpanded(false);
     setIsScrubbing(false);
     setHoveredIndex(null);
-  }, [clearCollapseTimer, clearScrubHoldTimer]);
-
-  const scheduleCollapse = useCallback(() => {
-    clearCollapseTimer();
-    collapseTimerRef.current = window.setTimeout(() => {
-      if (isScrubbingRef.current || pointerDownRef.current) return;
-      setIsExpanded(false);
-      setHoveredIndex(null);
-      hoveredIndexRef.current = null;
-    }, AUTO_COLLAPSE_MS);
-  }, [clearCollapseTimer]);
-
-  // Reset transient expansion/scrub state if role changes
-  useEffect(() => {
-    pointerDownRef.current = null;
-    collapseImmediately();
-  }, [userRole, collapseImmediately]);
+  }, [userRole, clearScrubHoldTimer]);
 
   useEffect(() => {
     return () => {
-      clearCollapseTimer();
       clearScrubHoldTimer();
     };
-  }, [clearCollapseTimer, clearScrubHoldTimer]);
+  }, [clearScrubHoldTimer]);
 
   const resolveSlotIndex = useCallback(
     (clientX: number): number => {
@@ -267,31 +218,6 @@ const MorphingDockContent = memo(function MorphingDockContent({
     [triggerSlotHaptic]
   );
 
-  // Document-level outside tap dismissal & Escape collapse while expanded
-  useEffect(() => {
-    if (!isExpanded) return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        collapseImmediately();
-      }
-    };
-
-    const handleOutsidePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (dockWrapperRef.current && target && !dockWrapperRef.current.contains(target)) {
-        collapseImmediately();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('pointerdown', handleOutsidePointerDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('pointerdown', handleOutsidePointerDown);
-    };
-  }, [isExpanded, collapseImmediately]);
-
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
       if (e.pointerType !== 'touch' && e.button !== 0) return;
@@ -300,13 +226,7 @@ const MorphingDockContent = memo(function MorphingDockContent({
       }
 
       suppressNextClickRef.current = false;
-      clearCollapseTimer();
       clearScrubHoldTimer();
-
-      const wasExpanded = isExpanded;
-      if (!wasExpanded) {
-        setIsExpanded(true);
-      }
 
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -318,33 +238,29 @@ const MorphingDockContent = memo(function MorphingDockContent({
         pointerId: e.pointerId,
         startX: e.clientX,
         downAt: performance.now(),
-        wasExpanded,
       };
 
-      if (wasExpanded) {
-        const idx = resolveSlotIndex(e.clientX);
-        hoveredIndexRef.current = idx;
-        setHoveredIndex(idx);
-      }
+      const idx = resolveSlotIndex(e.clientX);
+      hoveredIndexRef.current = idx;
+      setHoveredIndex(idx);
 
       // Enter scrubbing only after 140ms hold (or >8px horizontal drag in handlePointerMove)
       scrubHoldTimerRef.current = window.setTimeout(() => {
         if (!pointerDownRef.current) return;
-        const idx = resolveSlotIndex(pointerDownRef.current.startX);
+        const holdIdx = resolveSlotIndex(pointerDownRef.current.startX);
         isScrubbingRef.current = true;
         setIsScrubbing(true);
-        hoveredIndexRef.current = idx;
-        setHoveredIndex(idx);
+        hoveredIndexRef.current = holdIdx;
+        setHoveredIndex(holdIdx);
         triggerSlotHaptic();
       }, SCRUB_HOLD_DELAY_MS);
     },
-    [clearCollapseTimer, clearScrubHoldTimer, isExpanded, resolveSlotIndex, triggerSlotHaptic]
+    [clearScrubHoldTimer, resolveSlotIndex, triggerSlotHaptic]
   );
 
   const handlePointerMove = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
       if (pointerDownRef.current) {
-        clearCollapseTimer();
         const dx = Math.abs(e.clientX - pointerDownRef.current.startX);
 
         if (!isScrubbingRef.current && dx > SCRUB_DRAG_THRESHOLD_PX) {
@@ -365,20 +281,12 @@ const MorphingDockContent = memo(function MorphingDockContent({
         return;
       }
 
-      if (isExpanded && e.pointerType === 'mouse') {
-        clearCollapseTimer();
+      if (e.pointerType === 'mouse') {
         const nextIdx = resolveSlotIndex(e.clientX);
         updateScrubSlot(nextIdx, false);
       }
     },
-    [
-      clearCollapseTimer,
-      clearScrubHoldTimer,
-      isExpanded,
-      resolveSlotIndex,
-      triggerSlotHaptic,
-      updateScrubSlot,
-    ]
+    [clearScrubHoldTimer, resolveSlotIndex, triggerSlotHaptic, updateScrubSlot]
   );
 
   const finishPointerInteraction = useCallback(
@@ -403,41 +311,29 @@ const MorphingDockContent = memo(function MorphingDockContent({
       setIsScrubbing(false);
 
       if (commit && downState) {
-        // Single tap on collapsed pill ONLY opens it; navigate only if already expanded OR scrubbed
-        const shouldCommit = downState.wasExpanded || wasScrubbing;
-
-        if (shouldCommit) {
-          const finalIndex =
-            wasScrubbing && hoveredIndexRef.current !== null
-              ? hoveredIndexRef.current
-              : resolveSlotIndex(e.clientX);
-          const targetItem = navItems[finalIndex];
-          if (targetItem) {
-            triggerHaptic('medium');
-            if (targetItem.route !== activeRoute) {
-              navigate(targetItem.route);
-            }
+        const finalIndex =
+          wasScrubbing && hoveredIndexRef.current !== null
+            ? hoveredIndexRef.current
+            : resolveSlotIndex(e.clientX);
+        const targetItem = navItems[finalIndex];
+        if (targetItem) {
+          triggerHaptic('medium');
+          if (targetItem.route !== activeRoute) {
+            navigate(targetItem.route);
           }
-          suppressNextClickRef.current = true;
-          window.setTimeout(() => {
-            suppressNextClickRef.current = false;
-          }, 220);
-        } else {
-          suppressNextClickRef.current = true;
-          window.setTimeout(() => {
-            suppressNextClickRef.current = false;
-          }, 220);
         }
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 220);
       }
 
-      if (!pointerInsideRef.current) {
+      if (!pointerInsideRef.current || e.pointerType === 'touch') {
         setHoveredIndex(null);
         hoveredIndexRef.current = null;
       }
-
-      scheduleCollapse();
     },
-    [clearScrubHoldTimer, resolveSlotIndex, navItems, activeRoute, navigate, scheduleCollapse]
+    [clearScrubHoldTimer, resolveSlotIndex, navItems, activeRoute, navigate]
   );
 
   const handleMouseEnter = useCallback(() => {
@@ -445,11 +341,7 @@ const MorphingDockContent = memo(function MorphingDockContent({
       return;
     }
     pointerInsideRef.current = true;
-    clearCollapseTimer();
-    if (!isExpanded) {
-      setIsExpanded(true);
-    }
-  }, [clearCollapseTimer, isExpanded]);
+  }, []);
 
   const handleMouseLeave = useCallback(() => {
     if (performance.now() - lastTouchAtRef.current < TOUCH_SYNTHETIC_MOUSE_GUARD_MS) {
@@ -459,49 +351,41 @@ const MorphingDockContent = memo(function MorphingDockContent({
     if (!pointerDownRef.current) {
       setHoveredIndex(null);
       hoveredIndexRef.current = null;
-      scheduleCollapse();
     }
-  }, [scheduleCollapse]);
+  }, []);
 
-  const handleFocusCapture = useCallback(() => {
-    clearCollapseTimer();
-    if (!isExpanded) {
-      setIsExpanded(true);
+  const handleBlurCapture = useCallback((e: React.FocusEvent<HTMLElement>) => {
+    if (
+      !e.currentTarget.contains(e.relatedTarget as Node | null) &&
+      !pointerInsideRef.current &&
+      !pointerDownRef.current
+    ) {
+      setHoveredIndex(null);
+      hoveredIndexRef.current = null;
     }
-  }, [clearCollapseTimer, isExpanded]);
-
-  const handleBlurCapture = useCallback(
-    (e: React.FocusEvent<HTMLElement>) => {
-      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-        scheduleCollapse();
-      }
-    },
-    [scheduleCollapse]
-  );
+  }, []);
 
   const handleDockKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLElement>) => {
-      if (!isExpanded || navItems.length === 0) return;
+      if (navItems.length === 0) return;
       const currentFocusIdx = buttonRefs.current.findIndex((el) => el === document.activeElement);
       const baseIdx = currentFocusIdx >= 0 ? currentFocusIdx : activeIndex;
 
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        clearCollapseTimer();
         const next = (baseIdx + 1) % navItems.length;
         buttonRefs.current[next]?.focus();
         setHoveredIndex(next);
         hoveredIndexRef.current = next;
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        clearCollapseTimer();
         const prev = (baseIdx - 1 + navItems.length) % navItems.length;
         buttonRefs.current[prev]?.focus();
         setHoveredIndex(prev);
         hoveredIndexRef.current = prev;
       }
     },
-    [isExpanded, navItems.length, activeIndex, clearCollapseTimer]
+    [navItems.length, activeIndex]
   );
 
   const highlightedIndex = hoveredIndex !== null ? hoveredIndex : activeIndex;
@@ -542,14 +426,9 @@ const MorphingDockContent = memo(function MorphingDockContent({
 
   if (!activeItem) return null;
 
-  const ActiveIcon = activeItem.icon;
   const highlightedRoute = navItems[highlightedIndex]?.route ?? activeRoute;
   const scrubTooltipItem =
-    isExpanded && (isScrubbing || hoveredIndex !== null)
-      ? navItems[highlightedIndex] ?? null
-      : null;
-
-  const morphTransition = prefersReducedMotion ? DOCK_MORPH_REDUCED_TRANSITION : DOCK_MORPH_SPRING;
+    isScrubbing || hoveredIndex !== null ? navItems[highlightedIndex] ?? null : null;
 
   return (
     <div className="morphing-dock-layer pointer-events-none fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] inset-x-0 z-50 flex justify-center px-4 print:hidden">
@@ -567,7 +446,6 @@ const MorphingDockContent = memo(function MorphingDockContent({
         onPointerCancel={(e) => finishPointerInteraction(e, false)}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
-        onFocusCapture={handleFocusCapture}
         onBlurCapture={handleBlurCapture}
         onKeyDown={handleDockKeyDown}
         className="pointer-events-none relative flex h-[58px] w-full max-w-[min(28rem,calc(100vw-2rem))] items-end justify-center touch-none select-none sm:h-[66px]"
@@ -597,129 +475,84 @@ const MorphingDockContent = memo(function MorphingDockContent({
           </AnimatePresence>
         </div>
 
-        {/* Clean Pill <-> Dock transition without stretching child icons/labels */}
-        <AnimatePresence mode="popLayout" initial={false}>
-          {!isExpanded ? (
-            <motion.button
-              key="dock-pill"
-              type="button"
-              initial={prefersReducedMotion ? REDUCED_FADE_INITIAL : PILL_INITIAL}
-              animate={prefersReducedMotion ? REDUCED_FADE_ANIMATE : PILL_ANIMATE}
-              exit={prefersReducedMotion ? REDUCED_FADE_EXIT : PILL_EXIT}
-              transition={morphTransition}
-              transformTemplate={translateZTransformTemplate}
-              style={GPU_CAPSULE_STYLE}
-              aria-expanded={false}
-              aria-label={`Open navigation dock. Current page: ${activeItem.label}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (suppressNextClickRef.current) return;
-                clearCollapseTimer();
-                setIsExpanded(true);
-                scheduleCollapse();
-              }}
-              className="pointer-events-auto inline-flex items-center justify-center gap-2.5 whitespace-nowrap rounded-full border border-black/10 bg-white/85 px-4 py-2.5 text-xs font-medium text-[#0A0A0A] backdrop-blur-xl shadow-[0_10px_32px_rgba(10,10,10,0.10)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0A0A0A] dark:border-white/15 dark:bg-[#141414]/88 dark:text-[#FAFAFA] dark:shadow-[0_10px_34px_rgba(0,0,0,0.52)] dark:focus-visible:outline-[#FAFAFA]"
-            >
-              <span className="relative flex h-2 w-2 shrink-0 items-center justify-center" aria-hidden="true">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#16A34A]/55" />
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-[#16A34A]" />
-              </span>
-              <ActiveIcon
-                className="h-4 w-4 shrink-0 text-[#0A0A0A] dark:text-[#FAFAFA]"
-                strokeWidth={1.85}
-              />
-              <span className="font-display text-xs font-semibold tracking-tight text-[#0A0A0A] dark:text-[#FAFAFA]">
-                {activeItem.label}
-              </span>
-            </motion.button>
-          ) : (
-            <motion.nav
-              key="dock-expanded"
-              ref={dockRef}
-              aria-label="Primary Navigation"
-              initial={prefersReducedMotion ? REDUCED_FADE_INITIAL : DOCK_INITIAL}
-              animate={prefersReducedMotion ? REDUCED_FADE_ANIMATE : DOCK_ANIMATE}
-              exit={prefersReducedMotion ? REDUCED_FADE_EXIT : DOCK_EXIT}
-              transition={morphTransition}
-              transformTemplate={translateZTransformTemplate}
-              style={GPU_CAPSULE_STYLE}
-              className="pointer-events-auto relative flex w-full max-w-[min(28rem,calc(100vw-2rem))] items-center justify-between gap-0.5 rounded-[26px] border border-black/10 bg-white/85 p-1.5 backdrop-blur-xl shadow-[0_10px_32px_rgba(10,10,10,0.10)] sm:gap-1 sm:p-2 dark:border-white/15 dark:bg-[#141414]/88 dark:shadow-[0_10px_34px_rgba(0,0,0,0.52)]"
-            >
-              <LayoutGroup id="athena-morphing-dock">
-                {navItems.map((item, idx) => {
-                  const Icon = item.icon;
-                  const isActive = item.route === activeRoute;
-                  const isHighlighted = item.route === highlightedRoute;
-                  const isLifted = isScrubbing && isHighlighted;
+        {/* Permanently expanded multi-icon dock */}
+        <nav
+          ref={dockRef}
+          aria-label="Primary Navigation"
+          style={GPU_CAPSULE_STYLE}
+          className="pointer-events-auto relative flex w-full max-w-[min(28rem,calc(100vw-2rem))] items-center justify-between gap-0.5 rounded-[26px] border border-black/10 bg-white/85 p-1.5 backdrop-blur-xl shadow-[0_10px_32px_rgba(10,10,10,0.10)] sm:gap-1 sm:p-2 dark:border-white/15 dark:bg-[#141414]/88 dark:shadow-[0_10px_34px_rgba(0,0,0,0.52)]"
+        >
+          <LayoutGroup id="athena-morphing-dock">
+            {navItems.map((item, idx) => {
+              const Icon = item.icon;
+              const isActive = item.route === activeRoute;
+              const isHighlighted = item.route === highlightedRoute;
+              const isLifted = isScrubbing && isHighlighted;
 
-                  return (
-                    <button
-                      key={item.route}
-                      ref={(el) => {
-                        buttonRefs.current[idx] = el;
-                      }}
-                      type="button"
-                      data-nav-route={item.route}
-                      aria-current={isActive ? 'page' : undefined}
-                      aria-label={item.label}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (suppressNextClickRef.current) return;
-                        clearCollapseTimer();
-                        triggerHaptic('medium');
-                        if (item.route !== activeRoute) {
-                          navigate(item.route);
-                        }
-                        scheduleCollapse();
-                      }}
-                      className={`relative flex h-11 min-w-0 flex-1 flex-col items-center justify-center rounded-[20px] px-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0A0A0A] sm:h-12 sm:px-1.5 dark:focus-visible:outline-[#FAFAFA] ${
-                        isHighlighted
-                          ? 'text-[#0A0A0A] dark:text-[#FAFAFA]'
-                          : 'text-[#737373] hover:text-[#0A0A0A] dark:text-[#A3A3A3] dark:hover:text-[#FAFAFA]'
+              return (
+                <button
+                  key={item.route}
+                  ref={(el) => {
+                    buttonRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  data-nav-route={item.route}
+                  aria-current={isActive ? 'page' : undefined}
+                  aria-label={item.label}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (suppressNextClickRef.current) return;
+                    triggerHaptic('medium');
+                    if (item.route !== activeRoute) {
+                      navigate(item.route);
+                    }
+                  }}
+                  className={`relative flex h-11 min-w-0 flex-1 flex-col items-center justify-center rounded-[20px] px-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0A0A0A] sm:h-12 sm:px-1.5 dark:focus-visible:outline-[#FAFAFA] ${
+                    isHighlighted
+                      ? 'text-[#0A0A0A] dark:text-[#FAFAFA]'
+                      : 'text-[#737373] hover:text-[#0A0A0A] dark:text-[#A3A3A3] dark:hover:text-[#FAFAFA]'
+                  }`}
+                >
+                  {isHighlighted && (
+                    <motion.span
+                      layoutId="dock-glass-bubble"
+                      transition={prefersReducedMotion ? BUBBLE_REDUCED_TRANSITION : BUBBLE_SPRING}
+                      className={`pointer-events-none absolute inset-0 rounded-[20px] ${
+                        isScrubbing
+                          ? 'border border-[#16A34A]/40 bg-[#16A34A]/15 dark:border-[#16A34A]/45 dark:bg-[#254117]/55'
+                          : 'border border-black/10 bg-black/[0.07] dark:border-white/15 dark:bg-white/[0.12]'
                       }`}
-                    >
-                      {isHighlighted && (
-                        <motion.span
-                          layoutId="dock-glass-bubble"
-                          transition={prefersReducedMotion ? BUBBLE_REDUCED_TRANSITION : BUBBLE_SPRING}
-                          className={`pointer-events-none absolute inset-0 rounded-[20px] ${
-                            isScrubbing
-                              ? 'border border-[#16A34A]/40 bg-[#16A34A]/15 dark:border-[#16A34A]/45 dark:bg-[#254117]/55'
-                              : 'border border-black/10 bg-black/[0.07] dark:border-white/15 dark:bg-white/[0.12]'
-                          }`}
-                        />
-                      )}
+                    />
+                  )}
 
-                      <motion.span
-                        animate={
-                          prefersReducedMotion
-                            ? undefined
-                            : isLifted
-                            ? ICON_LIFTED_ANIMATE
-                            : ICON_REST_ANIMATE
-                        }
-                        transition={BUBBLE_SPRING}
-                        className="pointer-events-none relative z-10 flex flex-col items-center justify-center gap-0.5"
-                      >
-                        <Icon className="h-[18px] w-[18px] shrink-0" strokeWidth={isActive ? 2 : 1.75} />
-                        <span className="hidden max-w-full truncate text-[10px] font-medium leading-none sm:block">
-                          {item.shortLabel ?? item.label}
-                        </span>
-                      </motion.span>
+                  <motion.span
+                    animate={
+                      prefersReducedMotion
+                        ? undefined
+                        : isLifted
+                        ? ICON_LIFTED_ANIMATE
+                        : ICON_REST_ANIMATE
+                    }
+                    transition={BUBBLE_SPRING}
+                    className="pointer-events-none relative z-10 flex flex-col items-center justify-center gap-0.5"
+                  >
+                    <Icon className="h-[18px] w-[18px] shrink-0" strokeWidth={isActive ? 2 : 1.75} />
+                    <span className="hidden max-w-full truncate text-[10px] font-medium leading-none sm:block">
+                      {item.shortLabel ?? item.label}
+                    </span>
+                  </motion.span>
 
-                      {isActive && (
-                        <span
-                          aria-hidden="true"
-                          className="pointer-events-none absolute inset-x-0 bottom-0.5 z-10 mx-auto h-1 w-1 rounded-full bg-[#16A34A]"
-                        />
-                      )}
-                    </button>
-                  );
-                })}
-              </LayoutGroup>
-            </motion.nav>
-          )}
-        </AnimatePresence>
+                  {isActive && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-x-0 bottom-0.5 z-10 mx-auto h-1 w-1 rounded-full bg-[#16A34A]"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </LayoutGroup>
+        </nav>
       </motion.div>
     </div>
   );

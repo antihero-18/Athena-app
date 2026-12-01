@@ -1,6 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { CheckCheck, CheckCircle2, Clock, Plus, QrCode, XCircle } from 'lucide-react';
+import {
+  CheckCheck,
+  CheckCircle2,
+  Clock,
+  MapPin,
+  Play,
+  QrCode,
+  Square,
+  XCircle,
+} from 'lucide-react';
 import QRCode from 'qrcode';
 import { ModalDialog } from '../../components/ModalDialog';
 import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/SwissMotion';
@@ -12,6 +21,12 @@ import {
   getMetricTier,
   getTierLabel,
 } from '../../utils/metrics';
+import {
+  getStepProgress,
+  RollingWindowProgress,
+  SignedRollingStep,
+  signRollingStep,
+} from '../../utils/rollingQr';
 
 const STATUS_OPTIONS: { value: RollCallStatus; label: string; activeClass: string }[] = [
   {
@@ -22,7 +37,7 @@ const STATUS_OPTIONS: { value: RollCallStatus; label: string; activeClass: strin
   {
     value: 'late',
     label: 'Late',
-    activeClass: 'bg-[#0A0A0A] dark:bg-[#FAFAFA] text-white dark:text-[#0A0A0A]',
+    activeClass: 'bg-[#737373] text-white',
   },
   {
     value: 'excused',
@@ -36,20 +51,29 @@ const STATUS_OPTIONS: { value: RollCallStatus; label: string; activeClass: strin
   },
 ];
 
+const GRACE_OPTIONS = [5, 10, 15] as const;
+
+function formatCode6(code: string): string {
+  return code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
+}
+
 export function LecturerAttendance() {
   const {
     currentUser,
     courses,
     enrollments,
     excusedRequests,
-    attendanceSessions,
+    liveSessions,
+    sessionCheckIns,
     users,
     thresholds,
     activeSessionNumbers,
     currentRollCall,
     markRollCall,
     markAllPresent,
-    startNewSession,
+    startLiveSession,
+    endLiveSession,
+    overrideSessionAttendance,
     reviewExcusedRequest,
   } = useAcademic();
 
@@ -69,88 +93,88 @@ export function LecturerAttendance() {
     [lecturerCourses, selectedCourseId]
   );
 
-  const sessionNum = activeCourse ? activeSessionNumbers[activeCourse.id] ?? 17 : 17;
+  // Inline session configuration controls
+  const [gracePeriodMinutes, setGracePeriodMinutes] = useState<number>(10);
+  const [requireCampusLocation, setRequireCampusLocation] = useState<boolean>(false);
+  const [startingSession, setStartingSession] = useState<boolean>(false);
+  const [endingSession, setEndingSession] = useState<boolean>(false);
+
   const [qrOpen, setQrOpen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [signedQrByCourse, setSignedQrByCourse] = useState<
-    Record<string, { payload: string; expiresAt: string }>
-  >({});
-  const [countdownLabel, setCountdownLabel] = useState<string>('');
+  const [stepProgress, setStepProgress] = useState<RollingWindowProgress>(() =>
+    getStepProgress()
+  );
+  const [rollingStep, setRollingStep] = useState<SignedRollingStep | null>(null);
   const [banner, setBanner] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const [reviewerNotes, setReviewerNotes] = useState<Record<string, string>>({});
 
-  const activeSession = useMemo(() => {
+  const activeLiveSession = useMemo(() => {
     if (!activeCourse) return null;
     return (
-      attendanceSessions.find(
-        (s) => s.courseId === activeCourse.id && s.status === 'open'
-      ) ?? null
+      liveSessions.find((s) => s.courseId === activeCourse.id && s.isActive) ?? null
     );
-  }, [activeCourse, attendanceSessions]);
+  }, [activeCourse, liveSessions]);
 
-  const qrPayload = useMemo(() => {
-    if (!activeCourse) return '';
-    const signed = signedQrByCourse[activeCourse.id];
-    if (signed?.payload) return signed.payload;
-    if (activeSession) {
-      return JSON.stringify({
-        type: 'athena-attendance-v2',
-        sessionId: activeSession.id,
-        courseId: activeCourse.id,
-        courseCode: activeCourse.code,
-        session: activeSession.sessionNumber,
-        nonce: activeSession.tokenNonce,
-        expiresAt: new Date(activeSession.expiresAt).getTime(),
-      });
-    }
-    return `athena://checkin?courseId=${encodeURIComponent(activeCourse.id)}&session=${sessionNum}`;
-  }, [activeCourse, activeSession, sessionNum, signedQrByCourse]);
+  const latestLiveSession = useMemo(() => {
+    if (!activeCourse) return null;
+    if (activeLiveSession) return activeLiveSession;
+    return liveSessions.find((s) => s.courseId === activeCourse.id) ?? null;
+  }, [activeCourse, activeLiveSession, liveSessions]);
 
+  const sessionNum = activeCourse
+    ? latestLiveSession?.sessionNumber ?? activeSessionNumbers[activeCourse.id] ?? 17
+    : 17;
+
+  // 15-second rolling window ticker while an active live session is running
   useEffect(() => {
-    if (!qrOpen || !qrPayload) return;
-    let active = true;
-    void QRCode.toDataURL(qrPayload, {
-      margin: 2,
-      width: 260,
-      color: { dark: '#0A0A0A', light: '#FFFFFF' },
-    })
-      .then((url) => {
-        if (active) setQrDataUrl(url);
+    if (!activeLiveSession) {
+      return;
+    }
+    const tick = () => {
+      setStepProgress(getStepProgress());
+    };
+    tick();
+    const id = window.setInterval(tick, 200);
+    return () => window.clearInterval(id);
+  }, [activeLiveSession]);
+
+  // Re-sign HMAC payload & 6-digit rolling code on every 15-second step transition
+  useEffect(() => {
+    if (!activeLiveSession) {
+      setRollingStep(null);
+      setQrDataUrl('');
+      return;
+    }
+
+    let cancelled = false;
+    void signRollingStep(
+      activeLiveSession.id,
+      activeLiveSession.sessionSecret,
+      stepProgress.step
+    )
+      .then(async (signed) => {
+        if (cancelled) return;
+        setRollingStep(signed);
+        const url = await QRCode.toDataURL(signed.uri, {
+          margin: 2,
+          width: 260,
+          color: { dark: '#0A0A0A', light: '#FFFFFF' },
+        });
+        if (!cancelled) setQrDataUrl(url);
       })
       .catch(() => {
-        if (active) setQrDataUrl('');
+        if (!cancelled) setQrDataUrl('');
       });
-    return () => {
-      active = false;
-    };
-  }, [qrOpen, qrPayload]);
 
-  // Live expiry countdown for open session QR
-  useEffect(() => {
-    if (!qrOpen || !activeCourse) {
-      setCountdownLabel('');
-      return;
-    }
-    const expIso =
-      signedQrByCourse[activeCourse.id]?.expiresAt ?? activeSession?.expiresAt;
-    if (!expIso) {
-      setCountdownLabel('Static Session Code');
-      return;
-    }
-    const updateTimer = () => {
-      const diffSec = Math.max(0, Math.floor((new Date(expIso).getTime() - Date.now()) / 1000));
-      if (diffSec <= 0) {
-        setCountdownLabel('Expired — click New Session to rotate QR');
-      } else {
-        const mins = Math.floor(diffSec / 60);
-        const secs = diffSec % 60;
-        setCountdownLabel(`Expires in ${mins}:${secs.toString().padStart(2, '0')}`);
-      }
+    return () => {
+      cancelled = true;
     };
-    updateTimer();
-    const id = window.setInterval(updateTimer, 1000);
-    return () => window.clearInterval(id);
-  }, [qrOpen, activeCourse, activeSession, signedQrByCourse]);
+  }, [activeLiveSession, stepProgress.step]);
+
+  const activeSessionCheckIns = useMemo(() => {
+    if (!latestLiveSession) return [];
+    return sessionCheckIns.filter((r) => r.sessionId === latestLiveSession.id);
+  }, [latestLiveSession, sessionCheckIns]);
 
   const roster = useMemo(() => {
     if (!activeCourse) return [];
@@ -160,13 +184,51 @@ export function LecturerAttendance() {
         const student = users.find((u) => u.id === e.studentId);
         const pct = getAttendancePercentage(e.sessionsAttended, e.totalSessions);
         const tier = getMetricTier(pct, 'attendance', thresholds);
+        const sessionRecord = latestLiveSession
+          ? activeSessionCheckIns.find(
+              (r) => r.enrollmentId === e.id || r.studentId === e.studentId
+            ) ?? null
+          : null;
         const rollKey = `${activeCourse.id}::${sessionNum}::${e.id}`;
-        const status = currentRollCall[rollKey] ?? null;
-        return { enrollment: e, student, pct, tier, status };
+        const status: RollCallStatus | null =
+          sessionRecord?.status ?? currentRollCall[rollKey] ?? null;
+        return { enrollment: e, student, pct, tier, status, sessionRecord };
       })
       .filter((r) => r.student !== undefined)
       .sort((a, b) => a.student!.name.localeCompare(b.student!.name));
-  }, [activeCourse, enrollments, users, thresholds, sessionNum, currentRollCall]);
+  }, [
+    activeCourse,
+    enrollments,
+    users,
+    thresholds,
+    latestLiveSession,
+    activeSessionCheckIns,
+    sessionNum,
+    currentRollCall,
+  ]);
+
+  const rosterCounts = useMemo(() => {
+    let present = 0;
+    let late = 0;
+    let excused = 0;
+    let absent = 0;
+    let checkedIn = 0;
+
+    for (const row of roster) {
+      if (row.sessionRecord && row.sessionRecord.status !== 'absent') {
+        checkedIn += 1;
+      } else if (row.status === 'present' || row.status === 'late') {
+        checkedIn += 1;
+      }
+
+      if (row.status === 'present') present += 1;
+      else if (row.status === 'late') late += 1;
+      else if (row.status === 'excused') excused += 1;
+      else absent += 1;
+    }
+
+    return { present, late, excused, absent, checkedIn };
+  }, [roster]);
 
   const pendingExcused = useMemo(() => {
     if (!activeCourse) return [];
@@ -178,24 +240,90 @@ export function LecturerAttendance() {
       }));
   }, [activeCourse, excusedRequests, users]);
 
-  const handleStartNewSession = async () => {
-    if (!activeCourse) return;
+  const handleStartLiveSession = async () => {
+    if (!activeCourse || startingSession) return;
+    setStartingSession(true);
     triggerHaptic('medium');
-    const { session, encodedQr } = await startNewSession(activeCourse.id);
-    setSignedQrByCourse((prev) => ({
-      ...prev,
-      [activeCourse.id]: { payload: encodedQr, expiresAt: session.expiresAt },
-    }));
-    setQrOpen(true);
-    triggerHaptic('success');
-    setBanner({
-      type: 'ok',
-      text: `Started Session #${session.sessionNumber} with a 3-minute rotating QR check-in code.`,
+    const res = await startLiveSession(activeCourse.id, {
+      gracePeriodMinutes,
+      requireCampusLocation,
     });
+    setStartingSession(false);
+
+    if (res.ok && res.session) {
+      setQrOpen(true);
+      setBanner({
+        type: 'ok',
+        text: res.message ?? `Live Session #${res.session.sessionNumber} started.`,
+      });
+    } else {
+      setBanner({
+        type: 'error',
+        text: res.error ?? 'Failed to start live attendance session.',
+      });
+    }
+  };
+
+  const handleEndLiveSession = async () => {
+    if (!activeLiveSession || endingSession) return;
+    setEndingSession(true);
+    const res = await endLiveSession(activeLiveSession.id);
+    setEndingSession(false);
+    if (res.ok) {
+      setQrOpen(false);
+      setBanner({
+        type: 'ok',
+        text: res.message ?? 'Live session closed.',
+      });
+    } else {
+      setBanner({
+        type: 'error',
+        text: res.error ?? 'Could not close live session.',
+      });
+    }
+  };
+
+  const handleRowStatusClick = async (enrollmentId: string, nextStatus: RollCallStatus) => {
+    if (!activeCourse) return;
+    if (latestLiveSession) {
+      const res = await overrideSessionAttendance(
+        latestLiveSession.id,
+        enrollmentId,
+        nextStatus
+      );
+      if (!res.ok && res.error) {
+        setBanner({ type: 'error', text: res.error });
+      }
+      return;
+    }
+    markRollCall(activeCourse.id, enrollmentId, nextStatus);
   };
 
   const handleMarkAllPresent = async () => {
     if (!activeCourse) return;
+    if (latestLiveSession) {
+      let updated = 0;
+      for (const row of roster) {
+        if (row.status !== 'present' && row.status !== 'excused') {
+          const res = await overrideSessionAttendance(
+            latestLiveSession.id,
+            row.enrollment.id,
+            'present'
+          );
+          if (res.ok) updated += 1;
+        }
+      }
+      triggerHaptic('success');
+      setBanner({
+        type: 'ok',
+        text:
+          updated > 0
+            ? `Marked ${updated} student${updated === 1 ? '' : 's'} present for Session #${latestLiveSession.sessionNumber}.`
+            : 'All enrolled students are already marked present or excused.',
+      });
+      return;
+    }
+
     const res = await markAllPresent(activeCourse.id);
     setBanner({
       type: res.ok ? 'ok' : 'error',
@@ -214,13 +342,13 @@ export function LecturerAttendance() {
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+      <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
         <div>
           <h1 className="font-display text-2xl font-semibold tracking-tight text-[#0A0A0A] dark:text-[#FAFAFA]">
             Session Attendance & Roll Call
           </h1>
           <p className="mt-1 text-sm text-[#737373] dark:text-[#A3A3A3]">
-            Launch rotating QR check-ins, capture 4-state attendance, and adjudicate excused requests
+            Launch rotating 15-second QR check-ins, monitor live check-ins, and override roster statuses
           </p>
         </div>
 
@@ -264,30 +392,101 @@ export function LecturerAttendance() {
                   <span>Mark All Present</span>
                 </motion.button>
 
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.98 }}
-                  transition={SWISS_TAP_TRANSITION}
-                  onClick={() => {
-                    triggerHaptic('heavy');
-                    setQrOpen(true);
-                  }}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3.5 text-xs font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#FAFAFA]"
-                >
-                  <QrCode className="h-3.5 w-3.5" />
-                  <span>Session QR</span>
-                </motion.button>
+                {!activeLiveSession ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Inline Grace Period Selector */}
+                    <div
+                      role="group"
+                      aria-label="Grace period minutes"
+                      className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-2 py-1 dark:border-[#262626] dark:bg-[#141414]"
+                    >
+                      <Clock className="ml-1 h-3.5 w-3.5 text-[#737373]" />
+                      <span className="mr-1 text-[11px] font-medium text-[#737373] dark:text-[#A3A3A3]">
+                        Grace
+                      </span>
+                      {GRACE_OPTIONS.map((mins) => {
+                        const selected = gracePeriodMinutes === mins;
+                        return (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light');
+                              setGracePeriodMinutes(mins);
+                            }}
+                            className={`rounded-md px-2 py-1 font-mono-tabular text-[11px] font-medium transition-colors ${
+                              selected
+                                ? 'bg-[#0A0A0A] text-white dark:bg-[#FAFAFA] dark:text-[#0A0A0A]'
+                                : 'text-[#737373] hover:text-[#0A0A0A] dark:text-[#A3A3A3] dark:hover:text-[#FAFAFA]'
+                            }`}
+                          >
+                            {mins}m
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.98 }}
-                  transition={SWISS_TAP_TRANSITION}
-                  onClick={() => void handleStartNewSession()}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#FAFAFA] dark:text-[#0A0A0A]"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>New Session</span>
-                </motion.button>
+                    {/* Inline Campus Location (150m) Toggle */}
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.98 }}
+                      transition={SWISS_TAP_TRANSITION}
+                      aria-pressed={requireCampusLocation}
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setRequireCampusLocation((prev) => !prev);
+                      }}
+                      className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                        requireCampusLocation
+                          ? 'border-[#16A34A] bg-[#16A34A]/10 text-[#16A34A] dark:border-[#3B6824] dark:bg-[#254117]/30 dark:text-[#3B6824]'
+                          : 'border-[#E5E5E5] bg-[#FAFAFA] text-[#737373] hover:border-[#0A0A0A] hover:text-[#0A0A0A] dark:border-[#262626] dark:bg-[#141414] dark:text-[#A3A3A3]'
+                      }`}
+                    >
+                      <MapPin className="h-3.5 w-3.5" />
+                      <span>{requireCampusLocation ? 'Campus 150m' : 'GPS Off'}</span>
+                    </motion.button>
+
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.98 }}
+                      transition={SWISS_TAP_TRANSITION}
+                      disabled={startingSession}
+                      onClick={() => void handleStartLiveSession()}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0A0A0A] px-3.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:bg-[#FAFAFA] dark:text-[#0A0A0A] whitespace-nowrap"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>{startingSession ? 'Starting...' : 'Start Live Session'}</span>
+                    </motion.button>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.98 }}
+                      transition={SWISS_TAP_TRANSITION}
+                      onClick={() => {
+                        triggerHaptic('heavy');
+                        setQrOpen(true);
+                      }}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#16A34A] px-3.5 text-xs font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#254117] whitespace-nowrap"
+                    >
+                      <QrCode className="h-3.5 w-3.5" />
+                      <span>Live QR</span>
+                    </motion.button>
+
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.98 }}
+                      transition={SWISS_TAP_TRANSITION}
+                      disabled={endingSession}
+                      onClick={() => void handleEndLiveSession()}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#DC2626] px-3.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Square className="h-3.5 w-3.5" />
+                      <span>{endingSession ? 'Closing...' : 'End Session'}</span>
+                    </motion.button>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -319,6 +518,94 @@ export function LecturerAttendance() {
       ) : (
         activeCourse && (
           <>
+            {/* Live Session Summary Strip */}
+            {latestLiveSession && (
+              <section
+                aria-label="Live Attendance Session Status"
+                className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] p-5 dark:border-[#262626] dark:bg-[#141414]"
+              >
+                <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs">
+                      <span
+                        className={`font-semibold uppercase tracking-wide ${
+                          activeLiveSession
+                            ? 'text-[#16A34A] dark:text-[#3B6824]'
+                            : 'text-[#737373] dark:text-[#A3A3A3]'
+                        }`}
+                      >
+                        {activeLiveSession ? 'Live Session Active' : 'Latest Session Closed'}
+                      </span>
+                      <span className="text-[#737373]">·</span>
+                      <span className="text-[#0A0A0A] dark:text-[#FAFAFA]">
+                        {activeCourse.code} · Session #{latestLiveSession.sessionNumber}
+                      </span>
+                      <span className="text-[#737373]">·</span>
+                      <span className="text-[#737373] dark:text-[#A3A3A3]">
+                        {latestLiveSession.gracePeriodMinutes}m grace
+                      </span>
+                      {latestLiveSession.requireCampusLocation && (
+                        <>
+                          <span className="text-[#737373]">·</span>
+                          <span className="text-[#16A34A] dark:text-[#3B6824]">
+                            Campus {latestLiveSession.radiusMeters ?? 150}m lock
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-4 pt-1 font-mono-tabular text-xs">
+                      <span className="font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+                        {rosterCounts.checkedIn} / {roster.length} checked in
+                      </span>
+                      <span className="text-[#16A34A] dark:text-[#3B6824]">
+                        Present: {rosterCounts.present}
+                      </span>
+                      <span className="text-[#737373] dark:text-[#A3A3A3]">
+                        Late: {rosterCounts.late}
+                      </span>
+                      <span className="text-[#DC2626]">
+                        Absent: {rosterCounts.absent}
+                      </span>
+                    </div>
+                  </div>
+
+                  {activeLiveSession && rollingStep && (
+                    <div className="flex flex-wrap items-center gap-4">
+                      <div className="min-w-[190px] rounded-lg border border-[#E5E5E5] bg-white px-3.5 py-2.5 dark:border-[#262626] dark:bg-[#0A0A0A]">
+                        <div className="flex items-center justify-between text-[11px] text-[#737373] dark:text-[#A3A3A3]">
+                          <span>Rolling Code</span>
+                          <span className="font-mono-tabular">
+                            {stepProgress.remainingSeconds}s
+                          </span>
+                        </div>
+                        <div className="mt-0.5 font-mono-tabular text-xl font-semibold tracking-widest text-[#0A0A0A] dark:text-[#FAFAFA]">
+                          {formatCode6(rollingStep.code6)}
+                        </div>
+                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E5E5E5] dark:bg-[#262626]">
+                          <div
+                            className="h-full bg-[#16A34A] transition-[width] duration-200 ease-linear"
+                            style={{ width: `${stepProgress.progressPct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.98 }}
+                        transition={SWISS_TAP_TRANSITION}
+                        onClick={() => setQrOpen(true)}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-white px-3.5 text-xs font-medium text-[#0A0A0A] hover:border-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]"
+                      >
+                        <QrCode className="h-3.5 w-3.5" />
+                        <span>Project QR</span>
+                      </motion.button>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
             {/* Pending Excused Absence Requests */}
             {pendingExcused.length > 0 && (
               <section className="space-y-3 rounded-lg border border-[#0A0A0A] bg-[#FAFAFA] p-5 dark:border-[#FAFAFA] dark:bg-[#141414]">
@@ -365,7 +652,7 @@ export function LecturerAttendance() {
                           <button
                             type="button"
                             onClick={() => void handleExcusedDecision(request.id, 'approved')}
-                            className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1 rounded-lg bg-[#16A34A] dark:bg-[#254117] px-3 text-xs font-medium text-white"
+                            className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1 rounded-lg bg-[#16A34A] px-3 text-xs font-medium text-white dark:bg-[#254117]"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
                             <span>Approve</span>
@@ -398,7 +685,7 @@ export function LecturerAttendance() {
                   </h2>
                 </div>
                 <span className="font-mono-tabular text-xs text-[#737373] dark:text-[#A3A3A3]">
-                  Marked: {roster.filter((r) => r.status !== null).length} / {roster.length}
+                  Checked in: {rosterCounts.checkedIn} / {roster.length}
                 </span>
               </div>
 
@@ -408,71 +695,113 @@ export function LecturerAttendance() {
                 </div>
               ) : (
                 <SwissGrid className="divide-y divide-[#E5E5E5] dark:divide-[#262626]">
-                  {roster.map(({ enrollment, student, pct, tier, status }) => (
-                    <SwissItem
-                      key={enrollment.id}
-                      className="flex flex-col gap-4 px-6 py-4 lg:flex-row lg:items-center lg:justify-between"
-                    >
-                      <div>
-                        <div className="font-medium text-[#0A0A0A] dark:text-[#FAFAFA]">
-                          {student!.name}
-                        </div>
-                        <div className="mt-0.5 font-mono-tabular text-xs text-[#737373] dark:text-[#A3A3A3]">
-                          {student!.academicId} · {enrollment.sessionsAttended} /{' '}
-                          {enrollment.totalSessions} sessions attended
-                        </div>
-                      </div>
+                  {roster.map(({ enrollment, student, pct, tier, status, sessionRecord }) => {
+                    const effectiveStatus: RollCallStatus | null =
+                      status ?? (latestLiveSession ? 'absent' : null);
 
-                      <div className="flex flex-wrap items-center gap-4">
-                        <div className="min-w-[96px] text-right">
-                          <span
-                            className={`font-mono-tabular text-xl font-semibold ${getMetricTextClass(
-                              pct,
-                              'attendance',
-                              thresholds
-                            )}`}
-                          >
-                            {pct}%
-                          </span>
-                          <span
-                            className={`block text-[11px] font-medium ${getMetricTextClass(
-                              pct,
-                              'attendance',
-                              thresholds
-                            )}`}
-                          >
-                            {getTierLabel(tier, 'attendance')}
-                          </span>
+                    const statusBadgeClass =
+                      effectiveStatus === 'present'
+                        ? 'text-[#16A34A] dark:text-[#3B6824]'
+                        : effectiveStatus === 'late' || effectiveStatus === 'excused'
+                        ? 'text-[#737373] dark:text-[#A3A3A3]'
+                        : 'text-[#DC2626]';
+
+                    const statusBadgeText =
+                      effectiveStatus === 'present'
+                        ? 'Present'
+                        : effectiveStatus === 'late'
+                        ? 'Late'
+                        : effectiveStatus === 'excused'
+                        ? 'Excused'
+                        : 'Absent';
+
+                    return (
+                      <SwissItem
+                        key={enrollment.id}
+                        className="flex flex-col gap-4 px-6 py-4 lg:flex-row lg:items-center lg:justify-between"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-[#0A0A0A] dark:text-[#FAFAFA]">
+                              {student!.name}
+                            </span>
+                            {effectiveStatus !== null && (
+                              <span
+                                className={`font-mono-tabular text-[11px] font-semibold uppercase ${statusBadgeClass}`}
+                              >
+                                · {statusBadgeText}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 font-mono-tabular text-xs text-[#737373] dark:text-[#A3A3A3]">
+                            {student!.academicId} · {enrollment.sessionsAttended} /{' '}
+                            {enrollment.totalSessions} sessions attended
+                            {sessionRecord && (
+                              <span>
+                                {' '}
+                                ·{' '}
+                                {sessionRecord.method === 'qr'
+                                  ? 'QR Scan'
+                                  : sessionRecord.method === 'code'
+                                  ? '6-Digit Code'
+                                  : 'Manual Override'}
+                                {typeof sessionRecord.distanceMeters === 'number'
+                                  ? ` (${sessionRecord.distanceMeters}m)`
+                                  : ''}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
-                        {/* 4-State Interactive Attendance Toggle */}
-                        <div
-                          role="group"
-                          aria-label={`Attendance status for ${student!.name}`}
-                          className="inline-flex flex-wrap rounded-lg border border-[#E5E5E5] bg-white p-1 dark:border-[#262626] dark:bg-[#0A0A0A]"
-                        >
-                          {STATUS_OPTIONS.map((opt) => (
-                            <motion.button
-                              key={opt.value}
-                              type="button"
-                              whileTap={{ scale: 0.98 }}
-                              transition={SWISS_TAP_TRANSITION}
-                              onClick={() =>
-                                markRollCall(activeCourse.id, enrollment.id, opt.value)
-                              }
-                              className={`min-h-[30px] rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                                status === opt.value
-                                  ? opt.activeClass
-                                  : 'text-[#737373] hover:text-[#0A0A0A] dark:text-[#A3A3A3] dark:hover:text-[#FAFAFA]'
-                              }`}
+                        <div className="flex flex-wrap items-center gap-4">
+                          <div className="min-w-[96px] text-right">
+                            <span
+                              className={`font-mono-tabular text-xl font-semibold ${getMetricTextClass(
+                                pct,
+                                'attendance',
+                                thresholds
+                              )}`}
                             >
-                              {opt.label}
-                            </motion.button>
-                          ))}
+                              {pct}%
+                            </span>
+                            <span
+                              className={`block text-[11px] font-medium ${getMetricTextClass(
+                                pct,
+                                'attendance',
+                                thresholds
+                              )}`}
+                            >
+                              {getTierLabel(tier, 'attendance')}
+                            </span>
+                          </div>
+
+                          {/* 4-State Interactive Attendance Toggle / Manual Override */}
+                          <div
+                            role="group"
+                            aria-label={`Attendance status for ${student!.name}`}
+                            className="inline-flex flex-wrap rounded-lg border border-[#E5E5E5] bg-white p-1 dark:border-[#262626] dark:bg-[#0A0A0A]"
+                          >
+                            {STATUS_OPTIONS.map((opt) => (
+                              <motion.button
+                                key={opt.value}
+                                type="button"
+                                whileTap={{ scale: 0.98 }}
+                                transition={SWISS_TAP_TRANSITION}
+                                onClick={() => void handleRowStatusClick(enrollment.id, opt.value)}
+                                className={`min-h-[30px] rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                                  status === opt.value
+                                    ? opt.activeClass
+                                    : 'text-[#737373] hover:text-[#0A0A0A] dark:text-[#A3A3A3] dark:hover:text-[#FAFAFA]'
+                                }`}
+                              >
+                                {opt.label}
+                              </motion.button>
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    </SwissItem>
-                  ))}
+                      </SwissItem>
+                    );
+                  })}
                 </SwissGrid>
               )}
             </div>
@@ -480,24 +809,26 @@ export function LecturerAttendance() {
         )
       )}
 
-      {/* Projectable Signed Session QR Modal */}
+      {/* Projectable Live Rotating QR Modal */}
       <ModalDialog
-        open={qrOpen && activeCourse !== null}
+        open={qrOpen && activeCourse !== null && activeLiveSession !== null}
         onClose={() => setQrOpen(false)}
-        title="Lecture Check-In QR"
+        title="Live Attendance QR"
         subtitle={
-          activeCourse ? `${activeCourse.code} · Session #${sessionNum}` : undefined
+          activeCourse && activeLiveSession
+            ? `${activeCourse.code} · Session #${activeLiveSession.sessionNumber} · ${activeLiveSession.gracePeriodMinutes}m grace`
+            : undefined
         }
         maxWidthClass="max-w-sm"
       >
-        {activeCourse && (
-          <div className="text-center">
+        {activeCourse && activeLiveSession && (
+          <div className="space-y-4 text-center">
             <div className="flex justify-center">
               <div className="rounded-lg border border-[#E5E5E5] bg-white p-3 dark:border-[#262626]">
                 {qrDataUrl ? (
                   <img
                     src={qrDataUrl}
-                    alt={`Check-in QR code for ${activeCourse.code} Session ${sessionNum}`}
+                    alt={`Live rotating check-in QR for ${activeCourse.code} Session ${activeLiveSession.sessionNumber}`}
                     className="h-56 w-56"
                   />
                 ) : (
@@ -508,18 +839,61 @@ export function LecturerAttendance() {
               </div>
             </div>
 
-            {countdownLabel && (
-              <div className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-1 font-mono-tabular text-[11px] font-medium text-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]">
-                <Clock className="h-3 w-3" />
-                <span>{countdownLabel}</span>
+            {/* 15-Second Forest Green Countdown Bar */}
+            <div className="space-y-1.5">
+              <div className="h-2 w-full overflow-hidden rounded-full bg-[#E5E5E5] dark:bg-[#262626]">
+                <div
+                  className="h-full bg-[#16A34A] transition-[width] duration-200 ease-linear"
+                  style={{ width: `${stepProgress.progressPct}%` }}
+                />
               </div>
-            )}
+              <div className="flex items-center justify-between font-mono-tabular text-[11px] text-[#737373] dark:text-[#A3A3A3]">
+                <span>15s anti-screenshot rotation</span>
+                <span className="font-semibold text-[#16A34A] dark:text-[#3B6824]">
+                  {stepProgress.remainingSeconds}s
+                </span>
+              </div>
+            </div>
 
-            <p className="mt-3 text-xs text-[#737373] dark:text-[#A3A3A3]">
-              Students scan this code from Attendance → Scan Lecture QR
-            </p>
-            <div className="mt-2 rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-3 py-1.5 font-mono-tabular text-[11px] text-[#0A0A0A] dark:border-[#262626] dark:bg-[#0A0A0A] dark:text-[#FAFAFA]">
-              {activeCourse.code}:{sessionNum}
+            {/* Synced 6-Digit Rolling Code */}
+            <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-4 py-3 dark:border-[#262626] dark:bg-[#0A0A0A]">
+              <div className="text-[11px] font-medium text-[#737373] dark:text-[#A3A3A3]">
+                6-Digit Rolling Code (Camera Fallback)
+              </div>
+              <div className="mt-1 font-mono-tabular text-3xl font-semibold tracking-[0.22em] text-[#0A0A0A] dark:text-[#FAFAFA]">
+                {rollingStep ? formatCode6(rollingStep.code6) : '--- ---'}
+              </div>
+            </div>
+
+            {/* Live Checked-In Counter */}
+            <div className="rounded-lg border border-[#E5E5E5] bg-[#FAFAFA] px-4 py-2.5 text-xs dark:border-[#262626] dark:bg-[#0A0A0A]">
+              <div className="font-mono-tabular font-semibold text-[#0A0A0A] dark:text-[#FAFAFA]">
+                {rosterCounts.checkedIn} / {roster.length} students checked in
+              </div>
+              <div className="mt-1 flex items-center justify-center gap-3 font-mono-tabular text-[11px]">
+                <span className="text-[#16A34A] dark:text-[#3B6824]">
+                  Present {rosterCounts.present}
+                </span>
+                <span className="text-[#737373]">Late {rosterCounts.late}</span>
+                <span className="text-[#DC2626]">Absent {rosterCounts.absent}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-[#737373] dark:text-[#A3A3A3]">
+                {activeLiveSession.requireCampusLocation
+                  ? `Campus ${activeLiveSession.radiusMeters ?? 150}m lock active`
+                  : 'Campus GPS lock off'}
+              </span>
+              <button
+                type="button"
+                disabled={endingSession}
+                onClick={() => void handleEndLiveSession()}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#DC2626] px-3 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+              >
+                <Square className="h-3 w-3" />
+                <span>{endingSession ? 'Closing...' : 'End Session'}</span>
+              </button>
             </div>
           </div>
         )}
@@ -527,3 +901,4 @@ export function LecturerAttendance() {
     </div>
   );
 }
+

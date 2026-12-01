@@ -288,6 +288,45 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidLiveSession(data) {
+      return data.keys().hasAll(['id', 'courseId', 'lecturerId', 'lecturerUid', 'termId', 'sessionNumber', 'sessionSecret', 'startedAt', 'isActive', 'gracePeriodMinutes', 'requireCampusLocation', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'courseId', 'courseCode', 'lecturerId', 'lecturerUid', 'termId', 'sessionNumber', 'sessionSecret', 'startedAt', 'endedAt', 'isActive', 'gracePeriodMinutes', 'requireCampusLocation', 'campusLat', 'campusLng', 'radiusMeters', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.courseId)
+        && isValidId(data.lecturerId)
+        && isValidId(data.lecturerUid)
+        && isValidId(data.termId)
+        && data.sessionNumber is int && data.sessionNumber >= 1 && data.sessionNumber <= 500
+        && data.sessionSecret is string && data.sessionSecret.size() >= 16 && data.sessionSecret.size() <= 128
+        && data.startedAt is string && data.startedAt.size() <= 64
+        && (!('endedAt' in data) || (data.endedAt is string && data.endedAt.size() <= 64))
+        && (!('courseCode' in data) || (data.courseCode is string && data.courseCode.size() <= 24))
+        && data.isActive is bool
+        && (data.gracePeriodMinutes is int || data.gracePeriodMinutes is float) && data.gracePeriodMinutes >= 0 && data.gracePeriodMinutes <= 120
+        && data.requireCampusLocation is bool
+        && (!('campusLat' in data) || ((data.campusLat is int || data.campusLat is float) && data.campusLat >= -90 && data.campusLat <= 90))
+        && (!('campusLng' in data) || ((data.campusLng is int || data.campusLng is float) && data.campusLng >= -180 && data.campusLng <= 180))
+        && (!('radiusMeters' in data) || ((data.radiusMeters is int || data.radiusMeters is float) && data.radiusMeters >= 10 && data.radiusMeters <= 5000))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSessionCheckIn(data) {
+      return data.keys().hasAll(['id', 'sessionId', 'enrollmentId', 'courseId', 'studentId', 'studentUid', 'lecturerUid', 'status', 'method', 'checkedInAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'sessionId', 'enrollmentId', 'courseId', 'studentId', 'studentUid', 'lecturerUid', 'status', 'method', 'checkedInAt', 'distanceMeters', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.sessionId)
+        && isValidId(data.enrollmentId)
+        && isValidId(data.courseId)
+        && isValidId(data.studentId)
+        && isValidId(data.studentUid)
+        && isValidId(data.lecturerUid)
+        && data.status is string && data.status in ['present', 'late', 'absent', 'excused']
+        && data.method is string && data.method in ['qr', 'code', 'rollcall', 'excused_approval']
+        && data.checkedInAt is string && data.checkedInAt.size() <= 64
+        && (!('distanceMeters' in data) || ((data.distanceMeters is int || data.distanceMeters is float) && data.distanceMeters >= 0 && data.distanceMeters <= 20000000))
+        && data.updatedAt is timestamp;
+    }
+
     function isValidAttendanceSession(data) {
       return data.keys().hasAll(['id', 'courseId', 'lecturerUid', 'termId', 'sessionNumber', 'date', 'status', 'tokenNonce', 'expiresAt', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'courseId', 'lecturerUid', 'termId', 'sessionNumber', 'date', 'status', 'tokenNonce', 'expiresAt', 'createdAt', 'updatedAt'])
@@ -632,6 +671,52 @@ service cloud.firestore {
       allow delete: if isValidId(gradeId) && isAdmin();
     }
 
+    match /sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isSignedIn() && (
+        existing().isActive == true
+        || isAdmin()
+        || (isLecturer() && matchesLecturerIdentity(existing().lecturerUid))
+      );
+      allow list: if isSignedIn() && (
+        existing().isActive == true
+        || isAdmin()
+        || matchesLecturerIdentity(existing().lecturerUid)
+      );
+      allow create: if isValidId(sessionId) && isValidLiveSession(incoming()) && incoming().id == sessionId && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+        && (
+          isAdmin() ||
+          (
+            isLecturer()
+            && matchesLecturerIdentity(get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid)
+            && matchesLecturerIdentity(incoming().lecturerUid)
+          )
+        );
+      allow update: if isValidId(sessionId) && isValidLiveSession(incoming()) && incoming().updatedAt == request.time && (
+        isAdmin() ||
+        (
+          isLecturer()
+          && matchesLecturerIdentity(existing().lecturerUid)
+          && incoming().id == existing().id
+          && incoming().courseId == existing().courseId
+          && incoming().lecturerId == existing().lecturerId
+          && incoming().lecturerUid == existing().lecturerUid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'isActive',
+            'endedAt',
+            'sessionSecret',
+            'gracePeriodMinutes',
+            'requireCampusLocation',
+            'campusLat',
+            'campusLng',
+            'radiusMeters',
+            'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
     match /attendance/{recordId} {
       allow get: if isValidId(recordId) && isVerified() && (
         (isStudent() && matchesStudentIdentity(existing().studentUid, existing().studentId))
@@ -642,47 +727,110 @@ service cloud.firestore {
         matchesStudentIdentity(existing().studentUid, existing().studentId)
         || matchesLecturerIdentity(existing().lecturerUid)
       ));
-      allow create: if isValidId(recordId) && isValidAttendanceRecord(incoming()) && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
-        && (
-          isAdmin() ||
-          (
-            isLecturer()
-            && matchesLecturerIdentity(get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid)
-            && matchesLecturerIdentity(incoming().lecturerUid)
-          ) ||
-          (
-            isStudent()
-            && matchesStudentIdentity(incoming().studentUid, incoming().studentId)
-            && exists(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId))
-            && matchesStudentIdentity(get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentUid, get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentId)
-          )
-        );
-      allow update: if isValidId(recordId) && isValidAttendanceRecord(incoming()) && incoming().updatedAt == request.time && (
-        isAdmin() ||
+      allow create: if isValidId(recordId) && incoming().updatedAt == request.time && (
         (
-          isLecturer()
-          && matchesLecturerIdentity(existing().lecturerUid)
-          && incoming().id == existing().id
-          && incoming().enrollmentId == existing().enrollmentId
-          && incoming().studentId == existing().studentId
-          && incoming().studentUid == existing().studentUid
-          && incoming().courseId == existing().courseId
-          && incoming().lecturerUid == existing().lecturerUid
-          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
+          isValidSessionCheckIn(incoming())
+          && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId))
+          && (
+            isAdmin() ||
+            (
+              isLecturer()
+              && matchesLecturerIdentity(incoming().lecturerUid)
+              && matchesLecturerIdentity(get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.lecturerUid)
+            ) ||
+            (
+              isStudent()
+              && recordId == incoming().sessionId + '_' + request.auth.uid
+              && incoming().id == recordId
+              && !exists(/databases/$(database)/documents/attendance/$(recordId))
+              && incoming().studentUid == request.auth.uid
+              && matchesStudentIdentity(incoming().studentUid, incoming().studentId)
+              && incoming().status in ['present', 'late']
+              && incoming().method in ['qr', 'code']
+              && get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.isActive == true
+              && get(/databases/$(database)/documents/sessions/$(incoming().sessionId)).data.courseId == incoming().courseId
+              && exists(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId))
+              && matchesStudentIdentity(
+                get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentUid,
+                get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentId
+              )
+            )
+          )
         ) ||
         (
-          isStudent()
-          && matchesStudentIdentity(existing().studentUid, existing().studentId)
-          && incoming().id == existing().id
-          && incoming().enrollmentId == existing().enrollmentId
-          && incoming().studentId == existing().studentId
-          && incoming().studentUid == existing().studentUid
-          && incoming().courseId == existing().courseId
-          && incoming().lecturerUid == existing().lecturerUid
-          && incoming().sessionsAttended == existing().sessionsAttended + 1
-          && (incoming().totalSessions == existing().totalSessions || incoming().totalSessions == existing().totalSessions + 1)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
+          isValidAttendanceRecord(incoming())
+          && exists(/databases/$(database)/documents/courses/$(incoming().courseId))
+          && (
+            isAdmin() ||
+            (
+              isLecturer()
+              && matchesLecturerIdentity(get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.lecturerUid)
+              && matchesLecturerIdentity(incoming().lecturerUid)
+            ) ||
+            (
+              isStudent()
+              && recordId == 'att-' + incoming().enrollmentId
+              && matchesStudentIdentity(incoming().studentUid, incoming().studentId)
+              && exists(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId))
+              && matchesStudentIdentity(
+                get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentUid,
+                get(/databases/$(database)/documents/enrollments/$(incoming().enrollmentId)).data.studentId
+              )
+            )
+          )
+        )
+      );
+      allow update: if isValidId(recordId) && incoming().updatedAt == request.time && (
+        (
+          isValidSessionCheckIn(incoming())
+          && isValidSessionCheckIn(existing())
+          && (
+            isAdmin() ||
+            (
+              isLecturer()
+              && matchesLecturerIdentity(existing().lecturerUid)
+              && incoming().id == existing().id
+              && incoming().sessionId == existing().sessionId
+              && incoming().enrollmentId == existing().enrollmentId
+              && incoming().studentId == existing().studentId
+              && incoming().studentUid == existing().studentUid
+              && incoming().courseId == existing().courseId
+              && incoming().lecturerUid == existing().lecturerUid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'method', 'checkedInAt', 'updatedAt'])
+            )
+          )
+        ) ||
+        (
+          isValidAttendanceRecord(incoming())
+          && isValidAttendanceRecord(existing())
+          && (
+            isAdmin() ||
+            (
+              isLecturer()
+              && matchesLecturerIdentity(existing().lecturerUid)
+              && incoming().id == existing().id
+              && incoming().enrollmentId == existing().enrollmentId
+              && incoming().studentId == existing().studentId
+              && incoming().studentUid == existing().studentUid
+              && incoming().courseId == existing().courseId
+              && incoming().lecturerUid == existing().lecturerUid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
+            ) ||
+            (
+              isStudent()
+              && recordId == 'att-' + existing().enrollmentId
+              && matchesStudentIdentity(existing().studentUid, existing().studentId)
+              && incoming().id == existing().id
+              && incoming().enrollmentId == existing().enrollmentId
+              && incoming().studentId == existing().studentId
+              && incoming().studentUid == existing().studentUid
+              && incoming().courseId == existing().courseId
+              && incoming().lecturerUid == existing().lecturerUid
+              && incoming().sessionsAttended == existing().sessionsAttended + 1
+              && (incoming().totalSessions == existing().totalSessions || incoming().totalSessions == existing().totalSessions + 1)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['sessionsAttended', 'totalSessions', 'updatedAt'])
+            )
+          )
         )
       );
       allow delete: if isValidId(recordId) && isAdmin();
