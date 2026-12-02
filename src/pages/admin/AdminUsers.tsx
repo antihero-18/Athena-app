@@ -6,6 +6,7 @@ import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/Swi
 import { useAcademic } from '../../context/AcademicContext';
 import { Department, Role } from '../../types/academic';
 import { ParsedCsvResult, ParsedUserRow, parseUsersCsv } from '../../utils/imports';
+import { buildApiUrl } from '../../utils/rollingQr';
 
 type RoleFilter = 'all' | Role;
 
@@ -115,7 +116,7 @@ export function AdminUsers() {
     if (firebaseUser) {
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/imports/validate', {
+        const resp = await fetch(buildApiUrl('/api/imports/validate'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

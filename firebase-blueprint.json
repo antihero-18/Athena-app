@@ -206,7 +206,7 @@
     },
     "LiveSession": {
       "title": "LiveSession",
-      "description": "Anti-cheat rotating QR lecture session storing per-session HMAC secret, grace period, and optional 150m campus geofence.",
+      "description": "Anti-cheat rotating QR lecture session storing public ECDSA verify key, rolling PBKDF2 code verifier, grace period, and optional 150m campus geofence.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -216,7 +216,8 @@
         "sessionNumber": { "type": "number" },
         "lecturerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "sessionSecret": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "publicVerifyKey": { "type": "object" },
+        "codeVerifier": { "type": "string", "maxLength": 300 },
         "startedAt": { "type": "string", "maxLength": 64 },
         "endedAt": { "type": "string", "maxLength": 64 },
         "isActive": { "type": "boolean" },
@@ -227,7 +228,18 @@
         "radiusMeters": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "courseId", "termId", "sessionNumber", "lecturerId", "lecturerUid", "sessionSecret", "startedAt", "isActive", "gracePeriodMinutes", "requireCampusLocation", "updatedAt"]
+      "required": ["id", "courseId", "termId", "sessionNumber", "lecturerId", "lecturerUid", "startedAt", "isActive", "gracePeriodMinutes", "requireCampusLocation", "updatedAt"]
+    },
+    "LiveSessionPrivate": {
+      "title": "LiveSessionPrivate",
+      "description": "Lecturer/admin-only private ECDSA signing key subcollection document never readable by students.",
+      "type": "object",
+      "properties": {
+        "privateSigningKey": { "type": "object" },
+        "lecturerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["privateSigningKey", "lecturerUid", "updatedAt"]
     },
     "SessionAttendanceCheckIn": {
       "title": "SessionAttendanceCheckIn",
@@ -505,7 +517,11 @@
     },
     "/sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/LiveSession" },
-      "description": "Live anti-cheat rolling QR sessions managed by lecturers and admins."
+      "description": "Live anti-cheat rolling QR sessions managed by lecturers and admins without exposing signing secrets."
+    },
+    "/sessions/{sessionId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/LiveSessionPrivate" },
+      "description": "Lecturer/admin-restricted signing key backup for static Cloudflare/Capacitor fallback."
     },
     "/attendance_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/AttendanceSession" },

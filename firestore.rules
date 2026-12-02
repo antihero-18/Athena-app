@@ -288,16 +288,40 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPublicVerifyKey(jwk) {
+      return jwk is map
+        && jwk.keys().hasAll(['kty', 'crv', 'x', 'y'])
+        && jwk.keys().hasOnly(['kty', 'crv', 'x', 'y', 'ext', 'key_ops', 'alg'])
+        && jwk.kty == 'EC'
+        && jwk.crv == 'P-256'
+        && jwk.x is string && jwk.x.size() >= 16 && jwk.x.size() <= 128
+        && jwk.y is string && jwk.y.size() >= 16 && jwk.y.size() <= 128;
+    }
+
+    function isValidLiveSessionPrivate(data) {
+      return data.keys().hasAll(['privateSigningKey', 'lecturerUid', 'updatedAt'])
+        && data.keys().hasOnly(['privateSigningKey', 'lecturerUid', 'updatedAt'])
+        && data.privateSigningKey is map
+        && data.privateSigningKey.keys().hasAll(['kty', 'crv', 'x', 'y', 'd'])
+        && data.privateSigningKey.keys().hasOnly(['kty', 'crv', 'x', 'y', 'd', 'ext', 'key_ops', 'alg'])
+        && data.privateSigningKey.kty == 'EC'
+        && data.privateSigningKey.crv == 'P-256'
+        && data.privateSigningKey.d is string && data.privateSigningKey.d.size() >= 16 && data.privateSigningKey.d.size() <= 128
+        && isValidId(data.lecturerUid)
+        && data.updatedAt is timestamp;
+    }
+
     function isValidLiveSession(data) {
-      return data.keys().hasAll(['id', 'courseId', 'lecturerId', 'lecturerUid', 'termId', 'sessionNumber', 'sessionSecret', 'startedAt', 'isActive', 'gracePeriodMinutes', 'requireCampusLocation', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'courseId', 'courseCode', 'lecturerId', 'lecturerUid', 'termId', 'sessionNumber', 'sessionSecret', 'startedAt', 'endedAt', 'isActive', 'gracePeriodMinutes', 'requireCampusLocation', 'campusLat', 'campusLng', 'radiusMeters', 'updatedAt'])
+      return data.keys().hasAll(['id', 'courseId', 'lecturerId', 'lecturerUid', 'termId', 'sessionNumber', 'startedAt', 'isActive', 'gracePeriodMinutes', 'requireCampusLocation', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'courseId', 'courseCode', 'lecturerId', 'lecturerUid', 'termId', 'sessionNumber', 'publicVerifyKey', 'codeVerifier', 'startedAt', 'endedAt', 'isActive', 'gracePeriodMinutes', 'requireCampusLocation', 'campusLat', 'campusLng', 'radiusMeters', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.courseId)
         && isValidId(data.lecturerId)
         && isValidId(data.lecturerUid)
         && isValidId(data.termId)
         && data.sessionNumber is int && data.sessionNumber >= 1 && data.sessionNumber <= 500
-        && data.sessionSecret is string && data.sessionSecret.size() >= 16 && data.sessionSecret.size() <= 128
+        && (!('publicVerifyKey' in data) || isValidPublicVerifyKey(data.publicVerifyKey))
+        && (!('codeVerifier' in data) || (data.codeVerifier is string && data.codeVerifier.size() <= 300))
         && data.startedAt is string && data.startedAt.size() <= 64
         && (!('endedAt' in data) || (data.endedAt is string && data.endedAt.size() <= 64))
         && (!('courseCode' in data) || (data.courseCode is string && data.courseCode.size() <= 24))
@@ -704,6 +728,8 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'isActive',
             'endedAt',
+            'publicVerifyKey',
+            'codeVerifier',
             'sessionSecret',
             'gracePeriodMinutes',
             'requireCampusLocation',
@@ -715,6 +741,24 @@ service cloud.firestore {
         )
       );
       allow delete: if isValidId(sessionId) && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(sessionId) && isValidId(docId) && (
+          isAdmin() ||
+          (isLecturer() && matchesLecturerIdentity(get(/databases/$(database)/documents/sessions/$(sessionId)).data.lecturerUid))
+        );
+        allow list: if false;
+        allow create, update: if isValidId(sessionId) && isValidId(docId)
+          && docId == 'signing'
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && isValidLiveSessionPrivate(incoming())
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (isLecturer() && matchesLecturerIdentity(get(/databases/$(database)/documents/sessions/$(sessionId)).data.lecturerUid))
+          );
+        allow delete: if isValidId(sessionId) && isValidId(docId) && isAdmin();
+      }
     }
 
     match /attendance/{recordId} {

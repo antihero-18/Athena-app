@@ -101,13 +101,22 @@ import {
 import { setHapticsEnabled as setGlobalHapticsEnabled, triggerHaptic } from '../utils/haptics';
 import { ParsedCourseRow, ParsedUserRow } from '../utils/imports';
 import {
+  buildApiUrl,
+  buildRollingCodeVerifier,
+  cacheLecturerPrivateKey,
   DEFAULT_CAMPUS_RADIUS_METERS,
+  deriveStaticStepCode,
   generateSessionSecret,
+  generateSessionSigningKeyPair,
+  getAdjustedNowMs,
+  getCachedLecturerPrivateKey,
+  getTimeStep,
   haversineDistanceMeters,
   parseRollingInput,
   requestBrowserCoordinates,
-  verifyRollingCode,
-  verifyRollingQrToken,
+  syncServerClockOffset,
+  verifyEcdsaRollingQrToken,
+  verifyRollingCodeVerifier,
 } from '../utils/rollingQr';
 import {
   computeCourseAverage,
@@ -1519,7 +1528,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 sessionNumber: data.sessionNumber,
                 lecturerId: data.lecturerId,
                 lecturerUid: data.lecturerUid,
-                sessionSecret: data.sessionSecret,
+                publicVerifyKey:
+                  data.publicVerifyKey && typeof data.publicVerifyKey === 'object'
+                    ? (data.publicVerifyKey as JsonWebKey)
+                    : undefined,
+                codeVerifier:
+                  typeof data.codeVerifier === 'string' ? data.codeVerifier : undefined,
                 startedAt: data.startedAt,
                 endedAt: data.endedAt,
                 isActive: Boolean(data.isActive),
@@ -2512,6 +2526,22 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         (s) => s.courseId === courseId && s.isActive
       );
 
+      let keyPair: Awaited<ReturnType<typeof generateSessionSigningKeyPair>>;
+      try {
+        keyPair = await generateSessionSigningKeyPair();
+      } catch {
+        triggerHaptic('error');
+        return { ok: false, error: 'Web Crypto signing API unavailable in this browser.' };
+      }
+
+      cacheLecturerPrivateKey(sessionId, keyPair.privateSigningKey);
+      const initialStep = getTimeStep(getAdjustedNowMs());
+      const initialVerifier = await buildRollingCodeVerifier({
+        sessionId,
+        privateSigningKey: keyPair.privateSigningKey,
+        step: initialStep,
+      }).catch(() => undefined);
+
       const newSession: LiveAttendanceSession = {
         id: sessionId,
         courseId,
@@ -2520,7 +2550,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         sessionNumber: nextNum,
         lecturerId: course.lecturerId,
         lecturerUid,
-        sessionSecret: generateSessionSecret(),
+        publicVerifyKey: keyPair.publicVerifyKey,
+        ...(initialVerifier ? { codeVerifier: initialVerifier } : {}),
         startedAt: nowIso,
         isActive: true,
         gracePeriodMinutes:
@@ -2561,6 +2592,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
 
           await setDoc(doc(db, 'sessions', sessionId), {
             ...newSession,
+            updatedAt: serverTimestamp(),
+          });
+
+          await setDoc(doc(db, 'sessions', sessionId, 'private', 'signing'), {
+            privateSigningKey: keyPair.privateSigningKey,
+            lecturerUid,
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
@@ -2781,7 +2818,7 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         sessionNumber: live?.sessionNumber ?? (activeSessionNumbers[courseId] ?? 17),
         date: new Date().toISOString().slice(0, 10),
         status: 'open',
-        tokenNonce: live?.sessionSecret ?? generateSessionSecret(),
+        tokenNonce: live?.id ?? generateSessionSecret(),
         expiresAt: new Date(Date.now() + 15000).toISOString(),
         createdAt: live?.startedAt ?? new Date().toISOString(),
       };
@@ -2813,11 +2850,19 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       }
 
       let matchedSession: LiveAttendanceSession | null = null;
-      let checkInMethod: CheckInMethod = parsed.kind === 'qr' ? 'qr' : 'code';
+      const checkInMethod: CheckInMethod = parsed.kind === 'qr' ? 'qr' : 'code';
+
+      const enrolledStudentEnrollments = enrollments.filter(
+        (e) => e.studentId === currentUser.id && e.status === 'enrolled'
+      );
+      const enrolledCourseIds = new Set(enrolledStudentEnrollments.map((e) => e.courseId));
+
+      let activeCandidates = liveSessions.filter(
+        (s) => s.isActive && enrolledCourseIds.has(s.courseId)
+      );
 
       if (parsed.kind === 'qr') {
         let candidate = liveSessions.find((s) => s.id === parsed.sessionId) ?? null;
-
         if (!candidate && firebaseUser) {
           try {
             const snap = await getDoc(doc(db, 'sessions', sanitizeId(parsed.sessionId)));
@@ -2831,7 +2876,12 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
                 sessionNumber: data.sessionNumber,
                 lecturerId: data.lecturerId,
                 lecturerUid: data.lecturerUid,
-                sessionSecret: data.sessionSecret,
+                publicVerifyKey:
+                  data.publicVerifyKey && typeof data.publicVerifyKey === 'object'
+                    ? (data.publicVerifyKey as JsonWebKey)
+                    : undefined,
+                codeVerifier:
+                  typeof data.codeVerifier === 'string' ? data.codeVerifier : undefined,
                 startedAt: data.startedAt,
                 endedAt: data.endedAt,
                 isActive: Boolean(data.isActive),
@@ -2847,110 +2897,235 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
             // Closed or missing session
           }
         }
-
-        if (!candidate || !candidate.isActive) {
-          triggerHaptic('error');
-          return {
-            ok: false,
-            error: 'This attendance session has closed or is no longer active.',
-          };
+        if (candidate && candidate.isActive && !activeCandidates.some((s) => s.id === candidate!.id)) {
+          activeCandidates = [candidate, ...activeCandidates];
         }
-
-        const verifyRes = await verifyRollingQrToken({
-          sessionId: candidate.id,
-          sessionSecret: candidate.sessionSecret,
-          step: parsed.step,
-          sig: parsed.sig,
-        });
-
-        if (!verifyRes.ok) {
-          triggerHaptic('error');
-          return { ok: false, error: verifyRes.message };
-        }
-
-        matchedSession = candidate;
-      } else {
-        const enrolledCourseIds = new Set(
-          enrollments
-            .filter((e) => e.studentId === currentUser.id && e.status === 'enrolled')
-            .map((e) => e.courseId)
-        );
-
-        let activeCandidates = liveSessions.filter(
-          (s) => s.isActive && enrolledCourseIds.has(s.courseId)
-        );
-
-        if (activeCandidates.length === 0 && firebaseUser) {
-          try {
-            const snap = await getDocs(
-              query(collection(db, 'sessions'), where('isActive', '==', true))
-            );
-            const fetched: LiveAttendanceSession[] = [];
-            snap.forEach((d) => {
-              const data = d.data();
-              if (enrolledCourseIds.has(data.courseId)) {
-                fetched.push({
-                  id: d.id,
-                  courseId: data.courseId,
-                  courseCode: data.courseCode,
-                  termId: data.termId,
-                  sessionNumber: data.sessionNumber,
-                  lecturerId: data.lecturerId,
-                  lecturerUid: data.lecturerUid,
-                  sessionSecret: data.sessionSecret,
-                  startedAt: data.startedAt,
-                  endedAt: data.endedAt,
-                  isActive: Boolean(data.isActive),
-                  gracePeriodMinutes:
-                    typeof data.gracePeriodMinutes === 'number' ? data.gracePeriodMinutes : 10,
-                  requireCampusLocation: Boolean(data.requireCampusLocation),
-                  campusLat: typeof data.campusLat === 'number' ? data.campusLat : undefined,
-                  campusLng: typeof data.campusLng === 'number' ? data.campusLng : undefined,
-                  radiusMeters:
-                    typeof data.radiusMeters === 'number' ? data.radiusMeters : undefined,
-                });
-              }
-            });
-            activeCandidates = fetched;
-          } catch {
-            // Fall through to no active sessions
-          }
-        }
-
-        if (activeCandidates.length === 0) {
-          triggerHaptic('error');
-          return {
-            ok: false,
-            error: 'No active lecture session is open for your enrolled courses.',
-          };
-        }
-
-        let expiredMessage: string | null = null;
-        for (const candidate of activeCandidates) {
-          const verifyRes = await verifyRollingCode({
-            sessionId: candidate.id,
-            sessionSecret: candidate.sessionSecret,
-            code6: parsed.code6,
+      } else if (activeCandidates.length === 0 && firebaseUser) {
+        try {
+          const snap = await getDocs(
+            query(collection(db, 'sessions'), where('isActive', '==', true))
+          );
+          const fetched: LiveAttendanceSession[] = [];
+          snap.forEach((d) => {
+            const data = d.data();
+            if (enrolledCourseIds.has(data.courseId)) {
+              fetched.push({
+                id: d.id,
+                courseId: data.courseId,
+                courseCode: data.courseCode,
+                termId: data.termId,
+                sessionNumber: data.sessionNumber,
+                lecturerId: data.lecturerId,
+                lecturerUid: data.lecturerUid,
+                publicVerifyKey:
+                  data.publicVerifyKey && typeof data.publicVerifyKey === 'object'
+                    ? (data.publicVerifyKey as JsonWebKey)
+                    : undefined,
+                codeVerifier:
+                  typeof data.codeVerifier === 'string' ? data.codeVerifier : undefined,
+                startedAt: data.startedAt,
+                endedAt: data.endedAt,
+                isActive: Boolean(data.isActive),
+                gracePeriodMinutes:
+                  typeof data.gracePeriodMinutes === 'number' ? data.gracePeriodMinutes : 10,
+                requireCampusLocation: Boolean(data.requireCampusLocation),
+                campusLat: typeof data.campusLat === 'number' ? data.campusLat : undefined,
+                campusLng: typeof data.campusLng === 'number' ? data.campusLng : undefined,
+                radiusMeters:
+                  typeof data.radiusMeters === 'number' ? data.radiusMeters : undefined,
+              });
+            }
           });
-          if (verifyRes.ok) {
-            matchedSession = candidate;
-            break;
-          }
-          if (verifyRes.reason === 'expired') {
-            expiredMessage = verifyRes.message;
-          }
-        }
-
-        if (!matchedSession) {
-          triggerHaptic('error');
-          return {
-            ok: false,
-            error: expiredMessage ?? 'Invalid 6-digit rolling code. Check the live screen.',
-          };
+          activeCandidates = fetched;
+        } catch {
+          // Fall through to no active sessions
         }
       }
 
-      const matchedCourse = courses.find((c) => c.id === matchedSession!.courseId);
+      // 1. Primary verification via Express server when reachable (VITE_API_BASE_URL or same-origin)
+      let verifiedByServer = false;
+      let serverCoordsUsed: { lat: number; lng: number } | null = options?.coords ?? null;
+      let serverDistanceMeters: number | undefined;
+      let serverStatusHint: 'present' | 'late' | undefined;
+
+      if (firebaseUser) {
+        const candidateEnrollments = activeCandidates
+          .map((ses) => {
+            const enr = enrolledStudentEnrollments.find((e) => e.courseId === ses.courseId);
+            return enr ? { sessionId: ses.id, enrollmentId: enr.id } : null;
+          })
+          .filter((item): item is { sessionId: string; enrollmentId: string } => item !== null);
+
+        const targetSessionNeedsGps =
+          parsed.kind === 'qr'
+            ? activeCandidates.some((s) => s.id === parsed.sessionId && s.requireCampusLocation)
+            : activeCandidates.some((s) => s.requireCampusLocation);
+
+        if (targetSessionNeedsGps && !serverCoordsUsed) {
+          const geo = await requestBrowserCoordinates();
+          if (!geo.ok) {
+            triggerHaptic('error');
+            return {
+              ok: false,
+              error: `Campus location required (150m): ${geo.error}`,
+            };
+          }
+          serverCoordsUsed = { lat: geo.lat, lng: geo.lng };
+        }
+
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const resp = await fetch(buildApiUrl('/api/attendance/qr/verify'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              rawPayload,
+              candidateEnrollments,
+              coords: serverCoordsUsed,
+            }),
+          });
+
+          const contentType = resp.headers.get('content-type') ?? '';
+          if (contentType.includes('application/json') && resp.status !== 404 && resp.status !== 405) {
+            const json = (await resp.json()) as {
+              ok?: boolean;
+              valid?: boolean;
+              sessionId?: string;
+              status?: 'present' | 'late';
+              distanceMeters?: number;
+              serverTimeMs?: number;
+              error?: string;
+              reason?: string;
+            };
+
+            if (typeof json.serverTimeMs === 'number') {
+              syncServerClockOffset(json.serverTimeMs);
+            }
+
+            if (resp.ok && json.ok && json.valid && json.sessionId) {
+              matchedSession = activeCandidates.find((s) => s.id === json.sessionId) ?? null;
+              if (matchedSession) {
+                verifiedByServer = true;
+                serverDistanceMeters = json.distanceMeters;
+                serverStatusHint = json.status;
+              }
+            } else if (json.error && resp.status !== 502 && resp.status !== 503 && resp.status !== 504) {
+              // If server failed solely because QR was signed by static ECDSA key (no Express when lecturer created/signed),
+              // allow static ECDSA/codeVerifier check only if payload verifies against publicVerifyKey/codeVerifier.
+              const canTryStaticKey =
+                json.reason === 'invalid' &&
+                ((parsed.kind === 'qr' &&
+                  activeCandidates.some((s) => s.id === parsed.sessionId && s.publicVerifyKey)) ||
+                  (parsed.kind === 'code' &&
+                    activeCandidates.some((s) => Boolean(s.codeVerifier))));
+
+              if (!canTryStaticKey) {
+                triggerHaptic('error');
+                return { ok: false, error: json.error };
+              }
+            }
+          }
+        } catch {
+          // Static Cloudflare / Capacitor APK / offline fallback when Express host is unreachable
+        }
+      }
+
+      // 2. Seamless Static Fallback Verification (ECDSA P-256 publicVerifyKey + PBKDF2 codeVerifier)
+      if (!verifiedByServer) {
+        if (parsed.kind === 'qr') {
+          const candidate =
+            activeCandidates.find((s) => s.id === parsed.sessionId) ??
+            liveSessions.find((s) => s.id === parsed.sessionId) ??
+            null;
+
+          if (!candidate || !candidate.isActive) {
+            triggerHaptic('error');
+            return {
+              ok: false,
+              error: 'This attendance session has closed or is no longer active.',
+            };
+          }
+
+          if (!candidate.publicVerifyKey) {
+            triggerHaptic('error');
+            return {
+              ok: false,
+              error: 'Live verification key unavailable for this session.',
+            };
+          }
+
+          const verifyRes = await verifyEcdsaRollingQrToken({
+            sessionId: candidate.id,
+            publicVerifyKey: candidate.publicVerifyKey,
+            step: parsed.step,
+            sig: parsed.sig,
+          });
+
+          if (!verifyRes.ok) {
+            triggerHaptic('error');
+            return { ok: false, error: verifyRes.message };
+          }
+
+          matchedSession = candidate;
+        } else {
+          if (activeCandidates.length === 0) {
+            triggerHaptic('error');
+            return {
+              ok: false,
+              error: 'No active lecture session is open for your enrolled courses.',
+            };
+          }
+
+          let expiredMessage: string | null = null;
+          for (const candidate of activeCandidates) {
+            if (candidate.codeVerifier) {
+              const verifyRes = await verifyRollingCodeVerifier({
+                sessionId: candidate.id,
+                codeVerifier: candidate.codeVerifier,
+                code6: parsed.code6,
+              });
+              if (verifyRes.ok) {
+                matchedSession = candidate;
+                break;
+              }
+              if (verifyRes.reason === 'expired') {
+                expiredMessage = verifyRes.message;
+              }
+            } else if (!firebaseUser) {
+              const cachedPriv = getCachedLecturerPrivateKey(candidate.id);
+              if (cachedPriv) {
+                const nowStep = getTimeStep(getAdjustedNowMs());
+                for (const s of [nowStep, nowStep - 1]) {
+                  const expectedCode = await deriveStaticStepCode(cachedPriv, candidate.id, s);
+                  if (expectedCode === parsed.code6) {
+                    matchedSession = candidate;
+                    break;
+                  }
+                }
+                if (matchedSession) break;
+              }
+            }
+          }
+
+          if (!matchedSession) {
+            triggerHaptic('error');
+            return {
+              ok: false,
+              error: expiredMessage ?? 'Invalid 6-digit rolling code. Check the live screen.',
+            };
+          }
+        }
+      }
+
+      if (!matchedSession) {
+        triggerHaptic('error');
+        return { ok: false, error: 'Active lecture session could not be verified.' };
+      }
+
+      const matchedCourse = courses.find((c) => c.id === matchedSession.courseId);
       const target = enrollments.find(
         (e) =>
           e.studentId === currentUser.id &&
@@ -2982,13 +3157,14 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         };
       }
 
-      let distanceMeters: number | undefined;
+      let distanceMeters: number | undefined = serverDistanceMeters;
       if (
+        distanceMeters === undefined &&
         matchedSession.requireCampusLocation &&
         matchedSession.campusLat !== undefined &&
         matchedSession.campusLng !== undefined
       ) {
-        let coords = options?.coords ?? null;
+        let coords = serverCoordsUsed ?? options?.coords ?? null;
         if (!coords) {
           const geo = await requestBrowserCoordinates();
           if (!geo.ok) {
@@ -3017,12 +3193,14 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      const adjustedNowMs = getAdjustedNowMs();
       const elapsedMinutes =
-        (Date.now() - new Date(matchedSession.startedAt).getTime()) / 60_000;
+        (adjustedNowMs - new Date(matchedSession.startedAt).getTime()) / 60_000;
       const attendanceStatus: 'present' | 'late' =
-        elapsedMinutes <= matchedSession.gracePeriodMinutes ? 'present' : 'late';
+        serverStatusHint ??
+        (elapsedMinutes <= matchedSession.gracePeriodMinutes ? 'present' : 'late');
 
-      const nowIso = new Date().toISOString();
+      const nowIso = new Date(adjustedNowMs).toISOString();
       const lecturerUid =
         matchedSession.lecturerUid ?? target.lecturerUid ?? matchedCourse?.lecturerUid ?? studentUid;
 

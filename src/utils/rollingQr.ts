@@ -1,7 +1,55 @@
 export const ROLLING_WINDOW_MS = 15_000;
 export const DEFAULT_CAMPUS_RADIUS_METERS = 150;
+const CODE_VERIFIER_ITERATIONS = 5000;
 
 const textEncoder = new TextEncoder();
+
+let serverClockOffsetMs = 0;
+const lecturerPrivateKeyCache = new Map<string, JsonWebKey>();
+
+export function cacheLecturerPrivateKey(sessionId: string, privateKey: JsonWebKey): void {
+  if (sessionId && privateKey) {
+    lecturerPrivateKeyCache.set(sessionId, privateKey);
+  }
+}
+
+export function getCachedLecturerPrivateKey(sessionId: string): JsonWebKey | null {
+  return lecturerPrivateKeyCache.get(sessionId) ?? null;
+}
+
+export function clearCachedLecturerPrivateKeys(): void {
+  lecturerPrivateKeyCache.clear();
+}
+
+export function syncServerClockOffset(serverTimeMs: number, localNowMs = Date.now()): number {
+  if (typeof serverTimeMs === 'number' && Number.isFinite(serverTimeMs) && serverTimeMs > 0) {
+    serverClockOffsetMs = serverTimeMs - localNowMs;
+  }
+  return serverClockOffsetMs;
+}
+
+export function getServerClockOffsetMs(): number {
+  return serverClockOffsetMs;
+}
+
+export function getAdjustedNowMs(nowMs = Date.now()): number {
+  return nowMs + serverClockOffsetMs;
+}
+
+export function resolveApiBaseUrl(): string {
+  const metaEnv =
+    typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, unknown> }).env
+      ? ((import.meta as { env?: Record<string, unknown> }).env as Record<string, unknown>)
+      : undefined;
+  const raw = typeof metaEnv?.VITE_API_BASE_URL === 'string' ? metaEnv.VITE_API_BASE_URL.trim() : '';
+  return raw.replace(/\/+$/, '');
+}
+
+export function buildApiUrl(routePath: string): string {
+  const base = resolveApiBaseUrl();
+  const normalizedPath = routePath.startsWith('/') ? routePath : `/${routePath}`;
+  return base ? `${base}${normalizedPath}` : normalizedPath;
+}
 
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
@@ -9,6 +57,16 @@ function toBase64Url(bytes: Uint8Array): string {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function fromBase64Url(str: string): Uint8Array {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -22,8 +80,8 @@ function constantTimeEqual(a: string, b: string): boolean {
 
 export function generateSessionSecret(): string {
   const bytes = new Uint8Array(24);
-  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-    window.crypto.getRandomValues(bytes);
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
   } else {
     for (let i = 0; i < bytes.length; i += 1) {
       bytes[i] = Math.floor(Math.random() * 256);
@@ -32,7 +90,7 @@ export function generateSessionSecret(): string {
   return toBase64Url(bytes);
 }
 
-export function getTimeStep(timestampMs = Date.now()): number {
+export function getTimeStep(timestampMs = getAdjustedNowMs()): number {
   return Math.floor(timestampMs / ROLLING_WINDOW_MS);
 }
 
@@ -43,7 +101,7 @@ export interface RollingWindowProgress {
   progressPct: number;
 }
 
-export function getStepProgress(timestampMs = Date.now()): RollingWindowProgress {
+export function getStepProgress(timestampMs = getAdjustedNowMs()): RollingWindowProgress {
   const step = getTimeStep(timestampMs);
   const elapsedMs = ((timestampMs % ROLLING_WINDOW_MS) + ROLLING_WINDOW_MS) % ROLLING_WINDOW_MS;
   const remainingMs = Math.max(0, ROLLING_WINDOW_MS - elapsedMs);
@@ -88,16 +146,235 @@ export interface SignedRollingStep {
   uri: string;
 }
 
-export async function signRollingStep(
+export interface SessionSigningKeyPair {
+  publicVerifyKey: JsonWebKey;
+  privateSigningKey: JsonWebKey;
+}
+
+export async function generateSessionSigningKeyPair(): Promise<SessionSigningKeyPair> {
+  const subtle = typeof globalThis !== 'undefined' ? globalThis.crypto?.subtle : undefined;
+  if (!subtle) {
+    throw new Error('Web Crypto SubtleCrypto API is unavailable.');
+  }
+  const pair = await subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const [publicJwk, privateJwk] = await Promise.all([
+    subtle.exportKey('jwk', pair.publicKey),
+    subtle.exportKey('jwk', pair.privateKey),
+  ]);
+  return {
+    publicVerifyKey: publicJwk,
+    privateSigningKey: privateJwk,
+  };
+}
+
+export async function deriveStaticStepCode(
+  privateSigningKey: JsonWebKey,
   sessionId: string,
-  sessionSecret: string,
-  step = getTimeStep()
-): Promise<SignedRollingStep> {
-  const hmacBytes = await computeHmacBytes(sessionSecret, `${sessionId}:${step}`);
-  const sig = toBase64Url(hmacBytes);
-  const code6 = extractSixDigitCode(hmacBytes);
+  step: number
+): Promise<string> {
+  const keySeed = `${privateSigningKey.d ?? ''}:${privateSigningKey.x ?? ''}`;
+  const hmacBytes = await computeHmacBytes(keySeed, `code6:${sessionId}:${step}`);
+  return extractSixDigitCode(hmacBytes);
+}
+
+export async function signEcdsaRollingStep(params: {
+  sessionId: string;
+  privateSigningKey: JsonWebKey;
+  step?: number;
+}): Promise<SignedRollingStep> {
+  const { sessionId, privateSigningKey, step = getTimeStep() } = params;
+  const subtle = typeof globalThis !== 'undefined' ? globalThis.crypto?.subtle : undefined;
+  if (!subtle) {
+    throw new Error('Web Crypto SubtleCrypto API is unavailable.');
+  }
+  const cryptoKey = await subtle.importKey(
+    'jwk',
+    privateSigningKey,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign']
+  );
+  const signatureBuf = await subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    cryptoKey,
+    textEncoder.encode(`${sessionId}:${step}`)
+  );
+  const sig = toBase64Url(new Uint8Array(signatureBuf));
+  const code6 = await deriveStaticStepCode(privateSigningKey, sessionId, step);
   const uri = `athena://checkin?s=${encodeURIComponent(sessionId)}&t=${step}&sig=${encodeURIComponent(sig)}`;
   return { sessionId, step, sig, code6, uri };
+}
+
+export async function verifyEcdsaRollingQrToken(params: {
+  sessionId: string;
+  publicVerifyKey: JsonWebKey;
+  step: number;
+  sig: string;
+  nowMs?: number;
+}): Promise<RollingVerifyResult> {
+  const { sessionId, publicVerifyKey, step, sig, nowMs = getAdjustedNowMs() } = params;
+  if (!sessionId || !publicVerifyKey || !Number.isInteger(step) || !sig) {
+    return { ok: false, reason: 'invalid', message: 'Invalid or incomplete QR token.' };
+  }
+  const subtle = typeof globalThis !== 'undefined' ? globalThis.crypto?.subtle : undefined;
+  if (!subtle) {
+    return { ok: false, reason: 'invalid', message: 'Verification crypto API unavailable.' };
+  }
+
+  try {
+    const verifyKey = await subtle.importKey(
+      'jwk',
+      publicVerifyKey,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+    const sigBytes = fromBase64Url(sig.trim());
+    const sigCopy = new Uint8Array(sigBytes.length);
+    sigCopy.set(sigBytes);
+    const valid = await subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      verifyKey,
+      sigCopy,
+      textEncoder.encode(`${sessionId}:${step}`)
+    );
+    if (!valid) {
+      return { ok: false, reason: 'invalid', message: 'Invalid QR signature.' };
+    }
+  } catch {
+    return { ok: false, reason: 'invalid', message: 'Invalid QR signature.' };
+  }
+
+  const currentStep = getTimeStep(nowMs);
+  if (step === currentStep || step === currentStep - 1) {
+    return { ok: true, matchedStep: step };
+  }
+
+  return {
+    ok: false,
+    reason: 'expired',
+    message: 'QR expired — scan the live screen',
+  };
+}
+
+async function computePbkdf2VerifierHash(
+  sessionId: string,
+  step: number,
+  code6: string,
+  saltB64: string
+): Promise<string> {
+  const subtle = typeof globalThis !== 'undefined' ? globalThis.crypto?.subtle : undefined;
+  if (!subtle) {
+    throw new Error('Web Crypto SubtleCrypto API is unavailable.');
+  }
+  const baseKey = await subtle.importKey(
+    'raw',
+    textEncoder.encode(`${sessionId}:${step}:${code6}`),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const saltBytes = fromBase64Url(saltB64);
+  const saltCopy = new Uint8Array(saltBytes.length);
+  saltCopy.set(saltBytes);
+  const bits = await subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltCopy,
+      iterations: CODE_VERIFIER_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    128
+  );
+  return toBase64Url(new Uint8Array(bits));
+}
+
+export async function buildRollingCodeVerifier(params: {
+  sessionId: string;
+  privateSigningKey: JsonWebKey;
+  step: number;
+}): Promise<string> {
+  const { sessionId, privateSigningKey, step } = params;
+  const slots: string[] = [];
+  for (const s of [step, step - 1]) {
+    if (s < 0) continue;
+    const code6 = await deriveStaticStepCode(privateSigningKey, sessionId, s);
+    const saltBytes = new Uint8Array(8);
+    globalThis.crypto.getRandomValues(saltBytes);
+    const saltB64 = toBase64Url(saltBytes);
+    const hashB64 = await computePbkdf2VerifierHash(sessionId, s, code6, saltB64);
+    slots.push(`${s}:${saltB64}:${hashB64}`);
+  }
+  return slots.join('|');
+}
+
+export async function verifyRollingCodeVerifier(params: {
+  sessionId: string;
+  codeVerifier: string;
+  code6: string;
+  nowMs?: number;
+}): Promise<RollingVerifyResult> {
+  const { sessionId, codeVerifier, code6, nowMs = getAdjustedNowMs() } = params;
+  const cleanCode = code6.replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { ok: false, reason: 'invalid', message: 'Enter a valid 6-digit rolling code.' };
+  }
+
+  const currentStep = getTimeStep(nowMs);
+  const entries = codeVerifier
+    .split('|')
+    .map((part) => part.split(':'))
+    .filter((parts) => parts.length === 3)
+    .map(([stepStr, saltB64, hashB64]) => ({
+      step: Number(stepStr),
+      saltB64,
+      hashB64,
+    }))
+    .filter((e) => Number.isInteger(e.step) && e.saltB64 && e.hashB64);
+
+  let foundExpired = false;
+  for (const entry of entries) {
+    const expectedHash = await computePbkdf2VerifierHash(
+      sessionId,
+      entry.step,
+      cleanCode,
+      entry.saltB64
+    );
+    if (constantTimeEqual(expectedHash, entry.hashB64)) {
+      if (entry.step === currentStep || entry.step === currentStep - 1) {
+        return { ok: true, matchedStep: entry.step };
+      }
+      foundExpired = true;
+    }
+  }
+
+  if (foundExpired) {
+    return {
+      ok: false,
+      reason: 'expired',
+      message: 'QR expired — scan the live screen',
+    };
+  }
+
+  return { ok: false, reason: 'invalid', message: 'Invalid 6-digit rolling code.' };
+}
+
+export async function signRollingStep(
+  sessionSecret: string,
+  sessionIdOrStep: string,
+  step = getTimeStep()
+): Promise<SignedRollingStep> {
+  // Preserve signature compatibility (sessionId, sessionSecret, step)
+  const hmacBytes = await computeHmacBytes(sessionIdOrStep, `${sessionSecret}:${step}`);
+  const sig = toBase64Url(hmacBytes);
+  const code6 = extractSixDigitCode(hmacBytes);
+  const uri = `athena://checkin?s=${encodeURIComponent(sessionSecret)}&t=${step}&sig=${encodeURIComponent(sig)}`;
+  return { sessionId: sessionSecret, step, sig, code6, uri };
 }
 
 export type ParsedRollingInput =
@@ -167,7 +444,7 @@ export async function verifyRollingQrToken(params: {
   sig: string;
   nowMs?: number;
 }): Promise<RollingVerifyResult> {
-  const { sessionId, sessionSecret, step, sig, nowMs = Date.now() } = params;
+  const { sessionId, sessionSecret, step, sig, nowMs = getAdjustedNowMs() } = params;
   if (!sessionId || !sessionSecret || !Number.isInteger(step) || !sig) {
     return { ok: false, reason: 'invalid', message: 'Invalid or incomplete QR token.' };
   }
@@ -195,7 +472,7 @@ export async function verifyRollingCode(params: {
   code6: string;
   nowMs?: number;
 }): Promise<RollingVerifyResult> {
-  const { sessionId, sessionSecret, code6, nowMs = Date.now() } = params;
+  const { sessionId, sessionSecret, code6, nowMs = getAdjustedNowMs() } = params;
   const cleanCode = code6.replace(/\s+/g, '');
   if (!/^\d{6}$/.test(cleanCode)) {
     return { ok: false, reason: 'invalid', message: 'Enter a valid 6-digit rolling code.' };
@@ -209,7 +486,6 @@ export async function verifyRollingCode(params: {
     }
   }
 
-  // Distinguish recently expired 6-digit codes (up to 60s old) from wrong codes
   for (let offset = 2; offset <= 4; offset += 1) {
     const signed = await signRollingStep(sessionId, sessionSecret, currentStep - offset);
     if (constantTimeEqual(signed.code6, cleanCode)) {

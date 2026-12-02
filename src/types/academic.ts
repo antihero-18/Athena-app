@@ -205,7 +205,8 @@ export interface LiveAttendanceSession {
   sessionNumber: number;
   lecturerId: string;
   lecturerUid: string;
-  sessionSecret: string;
+  publicVerifyKey?: JsonWebKey;
+  codeVerifier?: string;
   startedAt: string;
   endedAt?: string;
   isActive: boolean;

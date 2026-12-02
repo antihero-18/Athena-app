@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   CheckCheck,
@@ -11,9 +11,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import QRCode from 'qrcode';
+import { doc, getDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { ModalDialog } from '../../components/ModalDialog';
 import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/SwissMotion';
 import { RollCallStatus, useAcademic } from '../../context/AcademicContext';
+import { db } from '../../firebase';
 import { triggerHaptic } from '../../utils/haptics';
 import {
   getAttendancePercentage,
@@ -22,10 +24,15 @@ import {
   getTierLabel,
 } from '../../utils/metrics';
 import {
+  buildApiUrl,
+  buildRollingCodeVerifier,
+  cacheLecturerPrivateKey,
+  getCachedLecturerPrivateKey,
   getStepProgress,
   RollingWindowProgress,
+  signEcdsaRollingStep,
   SignedRollingStep,
-  signRollingStep,
+  syncServerClockOffset,
 } from '../../utils/rollingQr';
 
 const STATUS_OPTIONS: { value: RollCallStatus; label: string; activeClass: string }[] = [
@@ -60,6 +67,7 @@ function formatCode6(code: string): string {
 export function LecturerAttendance() {
   const {
     currentUser,
+    firebaseUser,
     courses,
     enrollments,
     excusedRequests,
@@ -125,7 +133,10 @@ export function LecturerAttendance() {
     ? latestLiveSession?.sessionNumber ?? activeSessionNumbers[activeCourse.id] ?? 17
     : 17;
 
-  // 15-second rolling window ticker while an active live session is running
+  const prefetchedStepsRef = useRef<Record<string, SignedRollingStep>>({});
+  const lastVerifierStepRef = useRef<string>('');
+
+  // 15-second rolling window ticker while an active live session is running + lifecycle resync
   useEffect(() => {
     if (!activeLiveSession) {
       return;
@@ -135,10 +146,50 @@ export function LecturerAttendance() {
     };
     tick();
     const id = window.setInterval(tick, 200);
-    return () => window.clearInterval(id);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let capAppHandle: { remove?: () => Promise<void> } | null = null;
+    const capApp = (
+      window as unknown as {
+        Capacitor?: {
+          Plugins?: {
+            App?: {
+              addListener?: (
+                event: string,
+                cb: (state: { isActive: boolean }) => void
+              ) => Promise<{ remove?: () => Promise<void> }>;
+            };
+          };
+        };
+      }
+    ).Capacitor?.Plugins?.App;
+    if (capApp?.addListener) {
+      void capApp
+        .addListener('appStateChange', (state) => {
+          if (state.isActive) tick();
+        })
+        .then((handle) => {
+          capAppHandle = handle;
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (capAppHandle?.remove) {
+        void capAppHandle.remove().catch(() => undefined);
+      }
+    };
   }, [activeLiveSession]);
 
-  // Re-sign HMAC payload & 6-digit rolling code on every 15-second step transition
+  // Sign rolling QR payload & 6-digit code via Express (with prefetch), falling back to ECDSA + codeVerifier
   useEffect(() => {
     if (!activeLiveSession) {
       setRollingStep(null);
@@ -147,29 +198,125 @@ export function LecturerAttendance() {
     }
 
     let cancelled = false;
-    void signRollingStep(
-      activeLiveSession.id,
-      activeLiveSession.sessionSecret,
-      stepProgress.step
-    )
-      .then(async (signed) => {
-        if (cancelled) return;
-        setRollingStep(signed);
-        const url = await QRCode.toDataURL(signed.uri, {
-          margin: 2,
-          width: 260,
-          color: { dark: '#0A0A0A', light: '#FFFFFF' },
-        });
-        if (!cancelled) setQrDataUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setQrDataUrl('');
+    const sessionId = activeLiveSession.id;
+    const courseId = activeLiveSession.courseId;
+    const step = stepProgress.step;
+    const cacheKey = `${sessionId}:${step}`;
+
+    const applySignedStep = async (signed: SignedRollingStep) => {
+      if (cancelled) return;
+      setRollingStep(signed);
+      const url = await QRCode.toDataURL(signed.uri, {
+        margin: 2,
+        width: 260,
+        color: { dark: '#0A0A0A', light: '#FFFFFF' },
       });
+      if (!cancelled) setQrDataUrl(url);
+    };
+
+    const resolveStaticFallback = async (): Promise<SignedRollingStep | null> => {
+      let privateKey = getCachedLecturerPrivateKey(sessionId);
+      if (!privateKey && firebaseUser) {
+        try {
+          const privSnap = await getDoc(doc(db, 'sessions', sessionId, 'private', 'signing'));
+          const privData = privSnap.data();
+          if (privSnap.exists() && privData?.privateSigningKey) {
+            privateKey = privData.privateSigningKey as JsonWebKey;
+            cacheLecturerPrivateKey(sessionId, privateKey);
+          }
+        } catch {
+          // Ignore lookup error
+        }
+      }
+      if (!privateKey) return null;
+
+      const signed = await signEcdsaRollingStep({
+        sessionId,
+        privateSigningKey: privateKey,
+        step,
+      });
+
+      const verifierTag = `${sessionId}:${step}`;
+      if (firebaseUser && lastVerifierStepRef.current !== verifierTag) {
+        lastVerifierStepRef.current = verifierTag;
+        void buildRollingCodeVerifier({
+          sessionId,
+          privateSigningKey: privateKey,
+          step,
+        })
+          .then((codeVerifier) =>
+            updateDoc(doc(db, 'sessions', sessionId), {
+              codeVerifier,
+              updatedAt: serverTimestamp(),
+            })
+          )
+          .catch(() => undefined);
+      }
+      return signed;
+    };
+
+    const run = async () => {
+      const cached = prefetchedStepsRef.current[cacheKey];
+      if (cached) {
+        await applySignedStep(cached);
+      }
+
+      if (firebaseUser) {
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const resp = await fetch(buildApiUrl('/api/attendance/qr/sign'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ sessionId, courseId, step }),
+          });
+          const contentType = resp.headers.get('content-type') ?? '';
+          if (resp.ok && contentType.includes('application/json')) {
+            const json = (await resp.json()) as {
+              ok?: boolean;
+              serverTimeMs?: number;
+              current?: SignedRollingStep;
+              next?: SignedRollingStep;
+            };
+            if (typeof json.serverTimeMs === 'number') {
+              syncServerClockOffset(json.serverTimeMs);
+            }
+            if (json.ok && json.current) {
+              prefetchedStepsRef.current[`${sessionId}:${json.current.step}`] = json.current;
+              if (json.next) {
+                prefetchedStepsRef.current[`${sessionId}:${json.next.step}`] = json.next;
+              }
+              if (!cached) {
+                await applySignedStep(json.current);
+              }
+              return;
+            }
+          }
+        } catch {
+          // Express unreachable on static Cloudflare Pages / Capacitor APK — fall through cleanly
+        }
+      }
+
+      if (!cached) {
+        const staticSigned = await resolveStaticFallback();
+        if (staticSigned) {
+          await applySignedStep(staticSigned);
+        } else if (!cancelled) {
+          setQrDataUrl('');
+        }
+      }
+    };
+
+    void run().catch(() => {
+      if (!cancelled) setQrDataUrl('');
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [activeLiveSession, stepProgress.step]);
+  }, [activeLiveSession, stepProgress.step, firebaseUser]);
 
   const activeSessionCheckIns = useMemo(() => {
     if (!latestLiveSession) return [];

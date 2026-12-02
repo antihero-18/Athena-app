@@ -281,10 +281,65 @@ export const QrCheckInModal = memo(function QrCheckInModal({
       isInputFocusedRef.current = false;
       setIsInputFocused(false);
     }
+
+    if (!open) {
+      return () => {
+        stopCamera();
+      };
+    }
+
+    const resyncScannerOnResume = () => {
+      if (!isOpenRef.current) return;
+      const tracks = streamRef.current?.getVideoTracks() ?? [];
+      const hasLiveTrack = tracks.some((t) => t.readyState === 'live');
+      if (!hasLiveTrack || cameraStateRef.current === 'error') {
+        void startCamera();
+      } else if (!isInputFocusedRef.current) {
+        scheduleNextScan();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        resyncScannerOnResume();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let capAppHandle: { remove?: () => Promise<void> } | null = null;
+    const capApp = (
+      window as unknown as {
+        Capacitor?: {
+          Plugins?: {
+            App?: {
+              addListener?: (
+                event: string,
+                cb: (state: { isActive: boolean }) => void
+              ) => Promise<{ remove?: () => Promise<void> }>;
+            };
+          };
+        };
+      }
+    ).Capacitor?.Plugins?.App;
+    if (capApp?.addListener) {
+      void capApp
+        .addListener('appStateChange', (state) => {
+          if (state.isActive) resyncScannerOnResume();
+        })
+        .then((handle) => {
+          capAppHandle = handle;
+        })
+        .catch(() => undefined);
+    }
+
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (capAppHandle?.remove) {
+        void capAppHandle.remove().catch(() => undefined);
+      }
       stopCamera();
     };
-  }, [open, startCamera, stopCamera]);
+  }, [open, scheduleNextScan, startCamera, stopCamera]);
 
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

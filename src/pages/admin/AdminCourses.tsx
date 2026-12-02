@@ -6,6 +6,7 @@ import { SWISS_TAP_TRANSITION, SwissGrid, SwissItem } from '../../components/Swi
 import { useAcademic } from '../../context/AcademicContext';
 import { Course, Department, ScheduleSlot } from '../../types/academic';
 import { ParsedCourseRow, ParsedCsvResult, parseCoursesCsv } from '../../utils/imports';
+import { buildApiUrl } from '../../utils/rollingQr';
 
 const DEPARTMENTS: Department[] = [
   'Computer Science',
@@ -200,7 +201,7 @@ export function AdminCourses() {
     if (firebaseUser) {
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/imports/validate', {
+        const resp = await fetch(buildApiUrl('/api/imports/validate'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
